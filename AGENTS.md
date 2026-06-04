@@ -1,33 +1,41 @@
-> **First-time setup**: Customize this file for your project. Prompt the user to customize this file for their project.
-> For Mintlify product knowledge (components, configuration, writing standards),
-> install the Mintlify skill: `npx skills add https://mintlify.com/docs`
-
 # Documentation project instructions
 
 ## About this project
 
-- This is a documentation site built on [Mintlify](https://mintlify.com)
-- Pages are MDX files with YAML frontmatter
-- Configuration lives in `docs.json`
-- Use the Mintlify MCP server, `https://mcp.mintlify.com`, to edit content and settings via MCP
-- Use the Mintlify docs MCP server, `https://www.mintlify.com/docs/mcp`, to query information about using Mintlify via MCP
+- This is the **nanocap** documentation site, built on [Mintlify](https://mintlify.com).
+- Pages are MDX files with YAML frontmatter; navigation lives in `docs.json`.
+- The product source lives one level up: the `nanocap/` Cargo workspace and the
+  three end-to-end showcases (`nanocap-e2e-docker`, `nanocap-e2e-risk`,
+  `nanocap-e2e-mnist`).
+- For Mintlify product knowledge (components, configuration, writing standards),
+  install the Mintlify skill: `npx skills add https://mintlify.com/docs`.
 
 ## Terminology
 
-{/* Add product-specific terms and preferred usage */}
-{/* Example: Use "workspace" not "project", "member" not "user" */}
+- **Job** — a typed dataflow graph built with the `nanocap-api` DSL.
+- **Operator** — a node in the graph (source, map, filter, key_by, aggregate, sink).
+- **Coordinator** — the control-plane process; **worker daemon** — runs the
+  dataflow per shard; **driver** — submits the job.
+- **Control plane** (HTTP/JSON) vs. **data plane** (NNG + Cap'n Proto).
+- Prefer "worker daemon" over "node" when referring to the process; "node" is
+  the membership/registry term.
 
 ## Style preferences
 
-{/* Add any project-specific style rules below */}
+- Active voice and second person ("you").
+- Sentence case for headings; one idea per sentence.
+- Code formatting for file names, commands, paths, crate names, and symbols.
+- Bold for the rare UI element.
 
-- Use active voice and second person ("you")
-- Keep sentences concise — one idea per sentence
-- Use sentence case for headings
-- Bold for UI elements: Click **Settings**
-- Code formatting for file names, commands, paths, and code references
+## Content boundaries — grounded, not aspirational
 
-## Content boundaries
-
-{/* Define what should and shouldn't be documented */}
-{/* Example: Don't document internal admin features */}
+- **Document only what the showcases prove.** Every API in the guides is
+  exercised by a passing end-to-end test. Before documenting a capability, check
+  it against `nanocap/crates/nanocap-showcase-*` and the `nanocap-e2e-*`
+  harnesses.
+- **Mark designed-but-unwired capabilities explicitly.** Event-time watermarks,
+  checkpoint recovery, and multi-host clustering are designed and have plugin
+  crates but are not exercised by the showcases. Each tutorial has a "Scope"
+  section that states what it proves and what it doesn't — keep those honest.
+- Don't document internal design docs (`../docs/nanocap/`) as user-facing
+  product; they overstate maturity. Use them for background, verify against code.

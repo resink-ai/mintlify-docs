@@ -1,0 +1,155 @@
+---
+title: "Tutorial: distributed ML lifecycle (MNIST)"
+description: "Beyond a single dataflow — parallel ASHA tuning across nodes, a train→serve handoff through shared storage, autoscaled inference, and fault tolerance."
+---
+
+The MNIST showcase (`nanocap-e2e-mnist`) is the most ambitious of the three. It
+exercises a full **ML lifecycle** on nanocap — distributed tuning, a train→serve
+handoff, online inference with autoscaling, and fault tolerance — using MNIST as
+a *known-answer* workload so any failure points at the platform, not the model.
+
+## Run it
+
+```bash
+./nanocap-e2e-mnist/run_e2e.sh
+```
+
+The build also downloads MNIST, so the first run takes longer. A clean run prints
+each phase and ends with:
+
+```text
+  tuning done: finished=16, pruned=15, best_val_acc=0.9747
+  [resilience] tuning completed despite worker kill; 2 trial(s) rescheduled
+  KEY TEST: offline == online on all 100 images ✓
+  held-out test accuracy = 0.9733
+  nanocap-autoscale fired ScaleUp under load: autoscale ScaleUp 2→4 (rps=…, CpuBound)
+  endpoint still serving after replica kill ✓
+
+MNIST LIFECYCLE SHOWCASE: PASS
+```
+
+## The topology
+
+This showcase has **five** roles, not three — a tuning control plane, two train
+workers, a serve router that spawns replicas, and a driver.
+
+```text
+  mnist-driver ──┬─ /tune/start ─▶ tune-coordinatord :9100
+     ▲           │   (real Coordinator + control-api)
+     │           │        │ POST /train (trial)        ▲ /trials/epoch (ASHA gate)
+     │           │        ▼                             │
+     │           │   train-workerd node-a :9201   train-workerd node-b :9202
+     │           │        └── nanocap MLP trial ──┐  ┌──┘
+     │           │             writes checkpoint ─▶ shared /checkpoints
+     │           └─ /serve/deploy ─▶ serve-routerd :9300 │ (handoff)
+     │                                │ spawns + autoscales + replaces dead
+     └──── predictions ◀─ /predict ───┤
+                                  serve-replicad :9310, :9311, … (load checkpoint)
+```
+
+The worker/replica **data plane** — trial dispatch, per-epoch ASHA feedback, and
+serving inference — rides NNG + Cap'n Proto; driver endpoints, membership, and
+health ride HTTP.
+
+## The phases
+
+<Steps>
+  <Step title="Phase 0 — cluster sanity">
+    `GET /nodes` confirms the control plane and both train workers are healthy
+    and registered (HTTP membership via `nanocap-service-harness`).
+  </Step>
+  <Step title="Phase 1 — distributed data ingestion">
+    MNIST is loaded **once** into a shared directory and read by trials on every
+    node — not re-downloaded per trial. All workers report the same dataset
+    fingerprint.
+  </Step>
+  <Step title="Phase 2 — parallel ASHA tuning">
+    16 trials run **across both nodes**. **ASHA early-stop fires** (most trials
+    are pruned before max epochs), per-epoch metrics **stream back** to the
+    controller, and the best checkpoint is **persisted to the shared store**.
+  </Step>
+  <Step title="Phase 3 — train→serve handoff">
+    `POST /serve/deploy` — the checkpoint a **train** node wrote is read by
+    **serve** replicas. Shared storage plus the results API bridge the two halves.
+  </Step>
+  <Step title="Phase 4 — inference + autoscaling">
+    `POST /predict` under sustained load. Requests **fan out** across replicas;
+    the real **`nanocap-autoscale` policy** adds replicas under load (`ScaleUp`)
+    and removes them when idle (`ScaleDown`).
+  </Step>
+  <Step title="Key test — offline == online">
+    Predictions from a **locally-loaded** checkpoint match the **serve endpoint
+    exactly** on 100 test images. This transitively validates that tuning
+    produced a real model, the checkpoint persisted, shared storage bridged
+    train↔serve, and serving applies identical preprocessing (~97% test accuracy).
+  </Step>
+  <Step title="Phase 5 — resilience">
+    Kill a worker mid-tuning → its in-flight trials are **rescheduled**, results
+    unaffected. Kill a serve replica → the endpoint **stays up** via survivors
+    and a **replacement is spawned**.
+  </Step>
+</Steps>
+
+## What it uses from nanocap
+
+| Building block | Crate | Used for |
+| -------------- | ----- | -------- |
+| Control plane | `nanocap-coordinator` + `nanocap-control-api` | The tuning run is submitted as a real control-plane job. |
+| Autoscaling | `nanocap-autoscale::DefaultAutoscalePolicy` | `react` over bottleneck signals decides replica `ScaleUp`/`ScaleDown`. |
+| Membership + daemons | `nanocap-service-harness` | `/nodes/*`, `Daemon::serve`, and the health monitor that fires the reschedule callback on a dead worker. |
+| Data plane | `nanocap-transport-nng` + `mnist_rpc.capnp` | Trial dispatch, epoch/done feedback, and serving inference. |
+
+The ASHA controller, serve router, and autoscaler **orchestration** are showcase
+code that drives nanocap's primitives — the same daemon/membership plumbing as
+the other two tutorials, applied to an ML workload.
+
+## The model — a known-answer baseline
+
+A `784 → hidden → 10` fully-connected classifier (ReLU + softmax) trained with
+hand-written mini-batch SGD — **no heavy ML dependency**, so it builds fast. At
+`hidden = 128` it has ≈ **101.8k parameters** (the same budget as a small CNN)
+and reaches **~97–98% test accuracy** in ~16 epochs.
+
+<Note>
+  **Why an MLP, not a CNN?** nanocap is a distributed runtime, not an ML
+  framework — there's no autodiff/conv stack in-tree. An equal-parameter-budget
+  MLP hits the same known-answer accuracy and equally exercises every *platform*
+  property under test (distributed scheduling, shared state, serving,
+  autoscaling, fault tolerance), which is the point.
+</Note>
+
+## Drive it by hand
+
+```bash
+docker run --rm -p 9100:9100 -p 9300:9300 nanocap-mnist-e2e
+```
+
+```bash
+curl localhost:9100/nodes            # membership
+curl localhost:9100/tune/results     # tuning trials + best checkpoint
+curl localhost:9300/serve/info       # serve replicas
+```
+
+## Scope
+
+<Check>
+  **Proves:** distributed scheduling across nodes, ASHA early-stop with streamed
+  metrics, shared-state train→serve handoff, request fan-out with a real
+  autoscale policy, and fault tolerance (worker + replica kill) — all over the
+  reference NNG + Cap'n Proto data plane.
+</Check>
+
+<Warning>
+  **Does not claim:** multi-host (one container, multiple processes; "shared
+  storage" is a shared directory), a literal CNN, or first-class platform status
+  for the ASHA/serve/autoscale orchestration (it's showcase code driving the
+  primitives). The data plane rides the reference transport; driver endpoints and
+  membership ride HTTP.
+</Warning>
+
+**Where the code lives:** `nanocap/crates/nanocap-showcase-mnist` (model, ASHA,
+serving, five binaries) and `nanocap-e2e-mnist/` (Docker harness with the MNIST
+download). Shared daemon/membership plumbing lives in `nanocap-service-harness`.
+
+You've now seen all three showcases. To build your own, return to
+[Define a job](/guides/define-jobs) and [Deploy a job](/guides/deploy-jobs).

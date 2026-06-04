@@ -1,0 +1,150 @@
+---
+title: "Set up nanocap"
+description: "Install the toolchain, understand the workspace layout, and build nanocap from source."
+---
+
+This guide gets you from a fresh clone to a building, testing workspace. If you
+only want to *run* a showcase, you need nothing but Docker — see the
+[Quickstart](/quickstart).
+
+## Prerequisites
+
+<CardGroup cols={2}>
+  <Card title="Rust toolchain" icon="rust">
+    Stable Rust **1.85 or newer** to build the showcase crates (see the MSRV
+    note below). Install via [rustup](https://rustup.rs).
+  </Card>
+  <Card title="Build tools" icon="hammer">
+    `cmake` (builds the bundled NNG C library) and `capnproto` (the Cap'n Proto
+    schema compiler). Required for the reference transport and codec.
+  </Card>
+  <Card title="Docker" icon="docker">
+    Optional for local development; required to run the end-to-end showcases.
+  </Card>
+  <Card title="Git" icon="git-alt">
+    To clone the repository.
+  </Card>
+</CardGroup>
+
+Install the build tools:
+
+<CodeGroup>
+```bash macOS
+brew install rust cmake capnp
+```
+
+```bash Debian/Ubuntu
+apt-get install -y cmake capnproto
+# Install Rust via rustup (rust-lang.org), which gives you a recent stable.
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+</CodeGroup>
+
+## Clone and build
+
+```bash
+git clone https://github.com/shijinglu/distributed_job_systems.git
+cd distributed_job_systems/nanocap
+cargo build --release
+```
+
+Run the test suite for a single crate — for example the payment risk showcase:
+
+```bash
+cargo test -p nanocap-showcase-risk
+```
+
+<Check>
+  A green run of `cargo test -p nanocap-showcase-risk` confirms your toolchain,
+  `cmake`, and `capnp` are all wired up — that crate's build script compiles a
+  Cap'n Proto schema and its tests exercise the dataflow engine.
+</Check>
+
+## The MSRV gotcha
+
+<Warning>
+  The workspace pins **Rust 1.83** via `nanocap/rust-toolchain.toml`, but the
+  showcase crates' HTTP/CLI dependencies (`clap`, `reqwest`, and friends) pull
+  transitive crates whose manifests use **edition 2024**, which needs Rust
+  **≥ 1.85**. Under rustup the pin is honored, so a 1.83 build fails with
+  `feature edition2024 is required`.
+</Warning>
+
+There are two clean ways around it:
+
+<Tabs>
+  <Tab title="Use a newer stable locally">
+    A non-rustup `cargo` (for example Homebrew's) ignores `rust-toolchain.toml`
+    and uses its own recent stable, so host builds just work. If you use rustup,
+    override per-invocation:
+
+    ```bash
+    cargo +stable build --release -p nanocap-showcase-risk
+    ```
+  </Tab>
+  <Tab title="Drop the pin (what Docker does)">
+    The showcase Dockerfiles build with `rust:1.96-bookworm` and remove the pin
+    in the builder stage:
+
+    ```dockerfile
+    RUN rm -f rust-toolchain.toml rust-toolchain
+    RUN cargo build --release --locked -p nanocap-showcase-risk --bins
+    ```
+  </Tab>
+</Tabs>
+
+The lean **core** crates still build under 1.83; only the satellite showcase and
+service crates need the newer toolchain.
+
+## Workspace layout
+
+nanocap is a Cargo workspace under `nanocap/`. The crates split into a small
+core and a wide ring of plugins, connectors, and showcases.
+
+```text
+distributed_job_systems/
+├── nanocap/                       # the Cargo workspace
+│   └── crates/
+│       ├── nanocap-core           # IR, compile rules, operator + transport traits
+│       ├── nanocap-api            # the typed dataflow DSL (Job, Stream, ops)
+│       ├── nanocap-state          # keyed StateBackend + StateValue primitives
+│       ├── nanocap-minicluster    # in-process engine for tests & per-shard runs
+│       ├── nanocap-coordinator    # control-plane Coordinator (submit, plugins)
+│       ├── nanocap-control-api    # canonical HTTP control API router
+│       ├── nanocap-service-harness# daemon bootstrap, membership, NNG-RPC helpers
+│       ├── nanocap-transport-nng  # reference NNG transport
+│       ├── nanocap-codec-capnp    # reference Cap'n Proto codec
+│       ├── nanocap-autoscale      # autoscale policy (used by the MNIST showcase)
+│       ├── nanocap-showcase-*     # the three end-to-end showcase crates
+│       └── …                      # windows, watermark, connectors, security, …
+├── nanocap-e2e-docker/            # word-count Docker harness
+├── nanocap-e2e-risk/              # payment risk-scoring Docker harness
+├── nanocap-e2e-mnist/             # MNIST lifecycle Docker harness
+└── docs/nanocap/                  # internal design docs (PRD, tech designs)
+```
+
+### Crates you'll use most
+
+| Crate | Role in your code |
+| ----- | ----------------- |
+| `nanocap-api` | Build the job: `Job`, `Stream`, `key_by`, `aggregate`, `sink`. |
+| `nanocap-state` | Implement `StateValue` for the types that flow through your graph. |
+| `nanocap-minicluster` | Run a compiled job in-process (`MiniCluster`) and the built-in test operators (`VecSource`, `CollectSink`). |
+| `nanocap-service-harness` | Turn a job into a daemon: membership, `/health`, NNG-RPC dispatch. |
+| `nanocap-coordinator` + `nanocap-control-api` | Stand up a real control plane to submit jobs to. |
+
+## Add nanocap to a crate
+
+Inside the workspace, depend on the crates by path:
+
+```toml
+[dependencies]
+nanocap-api = { path = "../nanocap-api" }
+nanocap-state = { path = "../nanocap-state" }
+nanocap-minicluster = { path = "../nanocap-minicluster" }
+async-trait = "0.1"
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+```
+
+You're ready to [define a job](/guides/define-jobs).

@@ -1,0 +1,334 @@
+---
+title: "Define a distributed job"
+description: "Build a typed dataflow graph with the nanocap-api DSL — sources, stateless operators, keyed aggregation, and sinks — then compile and run it."
+---
+
+A nanocap job is a **typed dataflow graph** built with the `nanocap-api` DSL.
+The DSL is lazy: you chain handles to describe the graph, then `submit` compiles
+it. This guide builds up a real keyed-aggregation job piece by piece.
+
+## The shape of a job
+
+Every job follows the same skeleton:
+
+```rust
+use nanocap_api::Job;
+
+let mut job = Job::new().with_id(1);
+
+let source   = job.source::<MyInput, _, _>(|| my_source(), SCHEMA);
+let mapped   = source.map(|x| transform(x), SCHEMA);
+let keyed    = mapped.key_by(|x| x.key.clone());
+let agg      = keyed.aggregate(MyAgg, SCHEMA, /* parallelism */ 1);
+let _sink    = agg.sink(|| my_sink());
+
+let handle = job.submit(&compile_opts())?;   // compiles the graph
+```
+
+`submit` returns a `JobHandle` you hand to an executor (`MiniCluster` locally, or
+a worker daemon in a deployment). Nothing runs until then.
+
+## Record types implement `StateValue`
+
+Every value that flows along an edge — or is stored as keyed state — must
+implement `StateValue`, which encodes to and from bytes:
+
+```rust
+pub trait StateValue: Sized {
+    fn encode(&self) -> Bytes;
+    fn decode(bytes: &[u8]) -> Result<Self, StateError>;
+}
+```
+
+Primitives are provided (`u64`, `i64`, `bool`, `String`, `Bytes`). For your own
+types, either hand-roll a compact binary encoding or bridge `serde`:
+
+<Tabs>
+  <Tab title="serde + JSON (quick)">
+    ```rust
+    use bytes::Bytes;
+    use nanocap_core::state::StateError;
+    use nanocap_state::primitives::StateValue;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Serialize, Deserialize)]
+    struct Payment { user_id: String, amount: f64 }
+
+    impl StateValue for Payment {
+        fn encode(&self) -> Bytes {
+            Bytes::from(serde_json::to_vec(self).expect("serialize"))
+        }
+        fn decode(b: &[u8]) -> Result<Self, StateError> {
+            serde_json::from_slice(b)
+                .map_err(|e| StateError::Backend(format!("decode: {e}")))
+        }
+    }
+    ```
+
+    Readable and fast to write — good for showcases and moderate record rates.
+  </Tab>
+  <Tab title="Hand-rolled binary (tight)">
+    ```rust
+    use bytes::{Buf, BufMut, Bytes, BytesMut};
+
+    impl StateValue for WordCount {
+        fn encode(&self) -> Bytes {
+            let w = self.word.as_bytes();
+            let mut out = BytesMut::with_capacity(4 + w.len() + 8);
+            out.put_u32_le(w.len() as u32);
+            out.put_slice(w);
+            out.put_u64_le(self.count);
+            out.freeze()
+        }
+        fn decode(mut b: &[u8]) -> Result<Self, StateError> {
+            let len = b.get_u32_le() as usize;
+            let word = std::str::from_utf8(&b[..len]).unwrap().to_string();
+            b.advance(len);
+            Ok(Self { word, count: b.get_u64_le() })
+        }
+    }
+    ```
+
+    Minimal bytes on the wire — use it on hot paths.
+  </Tab>
+</Tabs>
+
+<Note>
+  **Schema ids.** Each edge carries a `SchemaId` (a `u64`). The compiler's
+  schema-equality rule only compares ids for equality, so a single shared id
+  across your graph is fine even when the *Rust* type differs per stage. The
+  showcases use one constant, e.g. `const SCHEMA: u64 = 100;`.
+</Note>
+
+## Sources
+
+A source produces records. `Job::source` takes a **factory** (called once per
+instance) and the output schema id:
+
+```rust
+use nanocap_minicluster::ops::VecSource;
+
+let source = job.source::<Payment, _, _>(
+    move || VecSource::new(payments.clone()),  // factory: FnMut() -> impl SourceFn
+    SCHEMA,
+);
+```
+
+`VecSource` (from `nanocap-minicluster::ops`) emits a pre-baked `Vec` once — ideal
+for tests and per-shard runs. For a custom source, implement `SourceFn`:
+
+```rust
+#[async_trait::async_trait]
+impl SourceFn<Payment> for MySource {
+    async fn next(&mut self) -> Result<Option<Payment>, OperatorError> {
+        // Return Ok(Some(record)) until exhausted, then Ok(None).
+    }
+}
+```
+
+The runtime polls `next` until it returns `None`, then emits an end-of-stream
+control frame downstream.
+
+## Stateless operators: map and filter
+
+```rust
+// 1:1 transform; provide the output schema id.
+let enriched = source.map(|p: Payment| enrich(p), SCHEMA);
+
+// Predicate filter; keeps records where the closure returns true.
+let big = enriched.filter(|p: &EnrichedPayment| p.amount > 1000.0);
+```
+
+Map and filter closures must be `Fn + Send + Sync + Clone`. Capture shared,
+read-only data behind an `Arc` (the closure is cloned per instance):
+
+```rust
+let profiles = Arc::new(load_profiles());
+let enriched = source.map(
+    move |p: Payment| enrich(&p, &profiles),
+    SCHEMA,
+);
+```
+
+## Keyed aggregation
+
+`key_by` makes the stream keyed; `aggregate` then maintains **one accumulator
+per key**. Implement `AggregateFn<K, T, U>`:
+
+```rust
+use nanocap_api::ops::AggregateFn;
+
+struct CountAgg;
+
+#[async_trait::async_trait]
+impl AggregateFn<String, Payment, RunningCount> for CountAgg {
+    async fn aggregate(
+        &self,
+        key: &String,
+        prev: Option<RunningCount>,   // previous per-key state (None on first record)
+        value: Payment,
+    ) -> Result<RunningCount, OperatorError> {
+        let count = prev.map_or(0, |c| c.count) + 1;
+        Ok(RunningCount { key: key.clone(), count })
+    }
+}
+```
+
+Wire it up:
+
+```rust
+let keyed = enriched.key_by(|p: &Payment| p.user_id.clone());
+let counts = keyed.aggregate(CountAgg, SCHEMA, /* parallelism */ 1);
+```
+
+<Tip>
+  The value returned by `aggregate` is **both** the per-key state stored by the
+  runtime **and** the record emitted downstream. To carry richer state than you
+  emit, make the output type a struct that holds *both* the accumulator and the
+  decision you want the sink to see — the [risk-scoring](/tutorials/risk-scoring)
+  tutorial does exactly this for sliding-window state.
+</Tip>
+
+The runtime drives the per-key load/store: it reads `prev` from the keyed state
+backend, calls your `aggregate`, and writes the result back, all keyed by the
+routing key that `key_by` stamped onto the frame. `parallelism` controls how
+many aggregate instances run; same-key records always land on the same instance.
+
+### Sliding windows on top of aggregate
+
+There is no separate windowing operator in the showcase path — you keep the
+window **inside** the accumulator and prune by event time:
+
+```rust
+async fn aggregate(&self, _k: &String, prev: Option<UserState>, p: Payment)
+    -> Result<UserState, OperatorError>
+{
+    let mut st = prev.unwrap_or_default();
+    st.events.push((p.country.clone(), p.event_time_ms));
+    // Keep only the trailing 30 minutes.
+    st.events.retain(|(_, t)| p.event_time_ms - t <= 30 * 60 * 1000);
+    // ... compute features from st.events, decide, store on st ...
+    Ok(st)
+}
+```
+
+<Warning>
+  This evaluates windows over the **event-time field** but in **arrival order**
+  (causal pruning). Reordering late events into an earlier event-time window
+  needs watermarks/buffering, which the showcases don't wire in. See each
+  tutorial's "Scope" section.
+</Warning>
+
+## Sinks
+
+A sink terminates a branch. `CollectSink` (from `nanocap-minicluster::ops`)
+gathers everything into a shared `Vec` you read after the run:
+
+```rust
+use nanocap_minicluster::ops::CollectSink;
+use std::sync::{Arc, Mutex};
+
+let (sink, buf) = CollectSink::<RunningCount>::new();
+let sink = Arc::new(Mutex::new(Some(sink)));
+let _handle = counts.sink(move || {
+    sink.lock().unwrap().take().expect("sink factory called once")
+});
+// ... after the run, read `buf.lock().unwrap()`.
+```
+
+For a custom sink, implement `SinkFn`:
+
+```rust
+#[async_trait::async_trait]
+impl SinkFn<RunningCount> for MySink {
+    async fn consume(&mut self, value: RunningCount) -> Result<(), OperatorError> {
+        // write to a DB, a queue, a file, …
+        Ok(())
+    }
+}
+```
+
+## Compile and run
+
+`submit` runs the compile rules (schema equality, operator registration, state
+versions) and returns a `JobHandle`. Run it through `MiniCluster`:
+
+```rust
+use nanocap_core::compile::CompileOptions;
+use nanocap_core::ir::IR_SCHEMA_VERSION;
+use nanocap_minicluster::MiniCluster;
+
+fn compile_opts() -> CompileOptions {
+    CompileOptions {
+        key_group_count: 4096,
+        registered_ops: (0x1000_0000u64..0x1000_0100u64).map(|t| (t, 1)).collect(),
+        provided_facades: vec![],
+        supported_min: 1,
+        supported_max: IR_SCHEMA_VERSION,
+    }
+}
+
+let handle = job.submit(&compile_opts())
+    .map_err(|e| anyhow::anyhow!("compile failed: {e:?}"))?;
+
+let report = MiniCluster::new(1).submit_and_run(handle).await?;
+assert!(report.all_clean(), "job did not finish cleanly: {report:?}");
+```
+
+<Check>
+  `report.all_clean()` is your run's pass/fail. After it returns true, read your
+  `CollectSink` buffer for the results.
+</Check>
+
+## The `!Send` driver caveat
+
+The DSL builder uses `Rc`, so the dataflow driver future is **`!Send`**. When you
+need to run a job from inside an async server handler (axum, an NNG reply
+handler), run it on a dedicated runtime via `spawn_blocking`:
+
+```rust
+pub fn run_blocking(input: Vec<Payment>, job_id: u64) -> anyhow::Result<Vec<Decision>> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2).enable_all().build()?;
+    rt.block_on(run_async(input, job_id))
+}
+
+// In the handler:
+let out = tokio::task::spawn_blocking(move || run_blocking(input, job_id)).await??;
+```
+
+This is exactly how the worker daemons run each task shard.
+
+## Full example
+
+A complete `source → map → key_by → aggregate → sink` job, mirroring the
+word-count showcase's `run_wordcount`:
+
+```rust
+pub async fn run_wordcount(words: Vec<String>, job_id: u64)
+    -> anyhow::Result<BTreeMap<String, u64>>
+{
+    let (sink, buf) = CollectSink::<WordCount>::new();
+    let sink = Arc::new(Mutex::new(Some(sink)));
+
+    let mut job = Job::new().with_id(job_id);
+    let source = job.source::<String, _, _>(move || VecSource::new(words.clone()), SCHEMA);
+    let keyed = source.key_by(|w: &String| w.clone());
+    let aggregated = keyed.aggregate(WordCountAgg, SCHEMA, 1);
+    let _sink = aggregated.sink(move || sink.lock().unwrap().take().unwrap());
+
+    let handle = job.submit(&compile_opts())?;
+    let report = MiniCluster::new(1).submit_and_run(handle).await?;
+    anyhow::ensure!(report.all_clean(), "job did not finish cleanly");
+
+    let mut counts = BTreeMap::new();
+    for wc in buf.lock().unwrap().iter() {
+        let e = counts.entry(wc.word.clone()).or_insert(0);
+        *e = (*e).max(wc.count);  // aggregate emits a running count per record
+    }
+    Ok(counts)
+}
+```
+
+Now you have a job that runs in-process. To run it across **separate worker
+processes** with a coordinator, continue to [Deploy a job](/guides/deploy-jobs).

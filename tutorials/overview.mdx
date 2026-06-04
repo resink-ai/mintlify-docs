@@ -1,0 +1,92 @@
+---
+title: "The three showcases"
+description: "Three runnable end-to-end showcases, each proving a different class of distributed workload on nanocap — and what each one does and doesn't claim."
+---
+
+nanocap ships three **end-to-end showcases**. Each one builds a Docker image,
+launches a coordinator and worker daemons as separate processes, submits a real
+job, and verifies the result — the container's exit code is the verdict. They're
+the source of truth for these docs: every API in the guides is exercised here.
+
+<CardGroup cols={3}>
+  <Card title="Word count" icon="hashtag" href="/tutorials/word-count">
+    **Distributed batch.** Shard files across workers, run a real
+    `key_by → aggregate` dataflow per shard, merge additive counts.
+  </Card>
+  <Card title="Payment risk scoring" icon="shield-halved" href="/tutorials/risk-scoring">
+    **Keyed-state streaming.** Per-user sliding windows, validation,
+    enrichment, shard-by-key, ordered reassembly.
+  </Card>
+  <Card title="MNIST lifecycle" icon="brain" href="/tutorials/mnist">
+    **ML platform.** Parallel ASHA tuning, train→serve handoff, autoscaled
+    inference, fault tolerance.
+  </Card>
+</CardGroup>
+
+## What each one demonstrates
+
+| Capability | Word count | Risk scoring | MNIST |
+| ---------- | :--------: | :----------: | :---: |
+| Control-plane job submit (`POST /api/v1/jobs`) | ✅ | ✅ | ✅ |
+| Plugin-artifact registration (BLAKE3 digest) | ✅ | ✅ | ✅ |
+| Real dataflow engine per worker | ✅ | ✅ | ✅ |
+| Keyed state | ✅ (counts) | ✅ (windows) | — |
+| Cross-process NNG + Cap'n Proto data plane | ✅ | ✅ | ✅ |
+| Distribution strategy | shard by file | shard by user (key) | trials across nodes |
+| Validation / enrichment | — | ✅ | — |
+| Autoscaling | — | — | ✅ |
+| Fault tolerance / reschedule | — | — | ✅ |
+
+## What none of them claim (yet)
+
+All three are **Product-Gate-flavored** tests — they prove the mechanism works
+end-to-end, not production hardening. Common non-claims:
+
+<AccordionGroup>
+  <Accordion title="Event-time watermarks and reordering" icon="clock">
+    Windows are evaluated over the event-time field but in arrival order. Late
+    events reassigned into an earlier window need watermarks/buffering
+    (`nanocap-plugin-watermark`, `nanocap-windows`), which the showcases don't
+    wire in.
+  </Accordion>
+  <Accordion title="Checkpoint recovery / exactly-once" icon="floppy-disk">
+    No worker-crash-then-restore-from-checkpoint or sink dedup test. The plugin
+    crates exist (`nanocap-plugin-checkpoint`, `nanocap-savepoint-lifecycle`)
+    but aren't exercised here.
+  </Accordion>
+  <Accordion title="Multi-host clusters" icon="network-wired">
+    Every process runs in one container for reproducibility; "shared storage" is
+    a shared directory, not a remote object store. The design supports multi-host
+    (see [Deploy a job](/guides/deploy-jobs#multi-host-notes)).
+  </Accordion>
+  <Accordion title="Full transport handshake" icon="handshake">
+    Only the task dispatch / data plane rides NNG + Cap'n Proto; the job API and
+    membership ride HTTP/JSON, and the full `ControlLink` handshake/credit
+    protocol isn't exercised.
+  </Accordion>
+</AccordionGroup>
+
+## How to read a tutorial
+
+Each tutorial follows the same arc:
+
+<Steps>
+  <Step title="Run it">
+    One command, and what a passing run prints.
+  </Step>
+  <Step title="The topology">
+    Which processes start and how they talk.
+  </Step>
+  <Step title="The job">
+    The dataflow graph and the key code, tied back to the guides.
+  </Step>
+  <Step title="The distribution">
+    How work is sharded and results reassembled — and why that strategy.
+  </Step>
+  <Step title="Scope">
+    Exactly what the showcase proves and what it leaves out.
+  </Step>
+</Steps>
+
+Start with [word count](/tutorials/word-count) — it's the smallest, and it
+establishes the submit-and-distribute pattern the other two build on.

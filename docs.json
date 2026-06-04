@@ -1,7 +1,7 @@
 {
   "$schema": "https://mintlify.com/docs.json",
   "theme": "mint",
-  "name": "Mintlify Starter Kit",
+  "name": "nanocap",
   "colors": {
     "primary": "#16A34A",
     "light": "#07C983",
@@ -9,26 +9,39 @@
   },
   "favicon": "/favicon.svg",
   "navigation": {
-    "pages": [
+    "groups": [
       {
-        "group": "Getting Started",
+        "group": "Getting started",
         "pages": [
           "index",
           "quickstart"
+        ]
+      },
+      {
+        "group": "Guides",
+        "pages": [
+          "guides/setup",
+          "guides/concepts",
+          "guides/define-jobs",
+          "guides/deploy-jobs"
+        ]
+      },
+      {
+        "group": "Tutorials",
+        "pages": [
+          "tutorials/overview",
+          "tutorials/word-count",
+          "tutorials/risk-scoring",
+          "tutorials/mnist"
         ]
       }
     ],
     "global": {
       "anchors": [
         {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
+          "anchor": "GitHub",
+          "href": "https://github.com/shijinglu/distributed_job_systems",
+          "icon": "github"
         }
       ]
     }
@@ -40,14 +53,14 @@
   "navbar": {
     "links": [
       {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
+        "label": "GitHub",
+        "href": "https://github.com/shijinglu/distributed_job_systems"
       }
     ],
     "primary": {
       "type": "button",
-      "label": "Dashboard",
-      "href": "https://app.mintlify.com"
+      "label": "Run a showcase",
+      "href": "/quickstart"
     }
   },
   "contextual": {
@@ -55,18 +68,12 @@
       "copy",
       "view",
       "chatgpt",
-      "claude",
-      "perplexity",
-      "mcp",
-      "cursor",
-      "vscode"
+      "claude"
     ]
   },
   "footer": {
     "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
+      "github": "https://github.com/shijinglu/distributed_job_systems"
     }
   }
 }

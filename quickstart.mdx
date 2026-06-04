@@ -1,47 +1,128 @@
 ---
 title: "Quickstart"
-description: "Begin with a guide on the fastest path to a successful outcome"
+description: "Run a complete distributed nanocap job end-to-end in Docker in about five minutes."
 ---
 
-Describe how someone begins using your product. What is the first thing they need to do? Are there any prerequisites?
-
-A quickstart should take someone from zero to using your product. They'll get a quick win and a sense of what they can accomplish.
+The fastest way to see nanocap working is to run one of its **end-to-end
+showcases**. Each showcase builds a Docker image, launches a coordinator plus
+worker daemons as separate processes inside one container, submits a real job,
+and verifies the result. The container's **exit code is the test verdict** —
+`0` means every assertion passed.
 
 ## Prerequisites
 
-Before you begin, you must have:
+- **Docker** (Desktop, Colima, or OrbStack). This is the only requirement to
+  run a showcase — the Rust toolchain is installed inside the build image.
+- About 2 GB of free disk for the build cache and image.
 
-- Requirement one (for example, Node.js 18+, a free account, an API key)
-- Requirement two (for example, a compatible device, a compatible browser, a compatible operating system)
+<Tip>
+  Want to build and iterate on the code instead of just running it? See
+  [Set up nanocap](/guides/setup) for the local toolchain.
+</Tip>
 
-## Get started
+## Run your first job
+
+The word-count showcase is the smallest one — a coordinator shards text files
+across two workers, each runs a real `source → key_by → aggregate → sink`
+dataflow, and the coordinator merges the per-word counts.
 
 <Steps>
-  <Step title="Install">
-    Describe how to install your product or sign up.
-
+  <Step title="Clone the repository">
     ```bash
-    npm install your-package
+    git clone https://github.com/shijinglu/distributed_job_systems.git
+    cd distributed_job_systems
     ```
   </Step>
-  <Step title="Configure">
-    Describe any setup or configuration needed before first use.
+  <Step title="Build and run the showcase">
+    The helper script builds the image and runs the container:
 
     ```bash
-    your-cli init
+    ./nanocap-e2e-docker/run_e2e.sh
     ```
+
+    The first build compiles the showcase crate in release mode, so expect a few
+    minutes. Subsequent runs reuse the Docker layer cache.
   </Step>
-  <Step title="Run it">
-    Show the first thing a user does to see it working.
+  <Step title="Read the verdict">
+    A clean run ends with:
 
-    ```bash
-    your-cli start
+    ```text
+    job <id> result: 73 distinct words, 123 total occurrences, 2 partials
+    all assertions passed:
+      - distinct word count matches ground truth (73)
+      - per-word totals match ground truth
+      - work distributed across 2 workers, shards disjoint + complete
+
+    PAT-SVC-01 SHOWCASE: PASS
     ```
+
+    and the container exits `0`. Any failed assertion prints the mismatch and
+    exits `1`.
   </Step>
 </Steps>
 
-<Tip>
-  Give people a way to get help. This could be a link to a support page, a chat with a customer support agent, or a forum for your product.
+## Try the other showcases
 
-  Example: Need help? Reach out to us at [support@yourcompany.com](mailto:support@yourcompany.com).
-</Tip>
+<CardGroup cols={3}>
+  <Card title="Word count" icon="hashtag" href="/tutorials/word-count">
+    `./nanocap-e2e-docker/run_e2e.sh` — distributed batch, shard + merge.
+  </Card>
+  <Card title="Payment risk scoring" icon="shield-halved" href="/tutorials/risk-scoring">
+    `./nanocap-e2e-risk/run_e2e.sh` — keyed-state streaming, per-user windows.
+  </Card>
+  <Card title="MNIST lifecycle" icon="brain" href="/tutorials/mnist">
+    `./nanocap-e2e-mnist/run_e2e.sh` — tuning, serving, autoscaling, resilience.
+  </Card>
+</CardGroup>
+
+## Inspect a running cluster
+
+Each showcase's coordinator exposes its control plane. Publish the port and
+drive it by hand:
+
+```bash
+# Runs the bundled driver, but also exposes the coordinator on :9090.
+docker run --rm -p 9090:9090 nanocap-wordcount-e2e
+```
+
+```bash
+# In another shell, against the live coordinator:
+curl localhost:9090/nodes            # registered worker daemons (membership)
+curl -XPOST localhost:9090/showcase/jobs \
+  -H 'content-type: application/json' \
+  -d '{"input_files":["/opt/nanocap/inputs/alpha.txt","/opt/nanocap/inputs/beta.txt"]}'
+```
+
+<Warning>
+  **macOS keychain error during build?** Docker's credential helper sometimes
+  blocks even anonymous public-image pulls with `error getting credentials …
+  Keychain Error`. Work around it without touching your global config:
+
+  ```bash
+  mkdir -p /tmp/nc-bin /tmp/nc-dockercfg
+  printf '#!/bin/sh\n[ "$1" = get ] && { echo "credentials not found in native keychain"; exit 1; }\nexit 0\n' \
+    > /tmp/nc-bin/docker-credential-empty && chmod +x /tmp/nc-bin/docker-credential-empty
+  printf '{"auths":{},"credsStore":"empty"}' > /tmp/nc-dockercfg/config.json
+  ln -sfn ~/.docker/cli-plugins /tmp/nc-dockercfg/cli-plugins
+  PATH=/tmp/nc-bin:$PATH DOCKER_CONFIG=/tmp/nc-dockercfg ./nanocap-e2e-docker/run_e2e.sh
+  ```
+</Warning>
+
+## What just happened
+
+The showcase exercised the full submit-and-distribute path:
+
+1. Two **worker daemons** started as separate processes and **self-registered**
+   with the coordinator over HTTP.
+2. The **driver** submitted a job through the coordinator's canonical control
+   API (`POST /api/v1/jobs`).
+3. The **coordinator** sharded the input and dispatched a task to each worker
+   over the **NNG + Cap'n Proto** data plane.
+4. Each worker ran the **real nanocap dataflow engine** on its shard and
+   returned a partial result.
+5. The coordinator merged the partials; the driver checked them against an
+   independently computed ground truth.
+
+To understand each piece, continue with [Concepts](/guides/concepts), then
+learn to [define](/guides/define-jobs) and [deploy](/guides/deploy-jobs) your
+own jobs.

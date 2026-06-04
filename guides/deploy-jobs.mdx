@@ -1,0 +1,307 @@
+---
+title: "Deploy a job across processes"
+description: "Turn an in-process job into a real distributed deployment: a coordinator control plane, worker daemons, an NNG + Cap'n Proto data plane, and a Docker package."
+---
+
+[Define a job](/guides/define-jobs) builds a graph that runs in-process. To run
+it as a **distributed** system you wrap it in three processes — a coordinator, a
+set of worker daemons, and a driver — connected by the two planes from
+[Concepts](/guides/concepts). The `nanocap-service-harness` crate provides the
+reusable plumbing so you write only the job-specific parts.
+
+## The deployment pattern
+
+```text
+   driver ──submit──▶ coordinatord :9090 ◀──register── workerd :9101 (NNG :9201)
+     ▲                    │  control API +     │                 workerd :9102 (NNG :9202)
+     │  result            │  membership +      │ task (NNG + Cap'n Proto)
+     └────────────────────┘  orchestration     ▼
+                                          run dataflow on shard → partial
+```
+
+This is the topology every showcase uses. The pieces:
+
+<CardGroup cols={3}>
+  <Card title="coordinatord" icon="tower-broadcast">
+    Serves the control API, tracks workers, shards + dispatches work, merges
+    results.
+  </Card>
+  <Card title="workerd" icon="server">
+    Self-registers, then runs the dataflow on each task shard and replies.
+  </Card>
+  <Card title="driver" icon="user-gear">
+    Submits the job and consumes (or verifies) the result.
+  </Card>
+</CardGroup>
+
+## 1. The worker daemon
+
+A worker runs **two surfaces**: an HTTP lifecycle plane (`/health`, `/shutdown`,
+self-registration) via `Daemon::serve`, and an NNG RPC server (the data plane)
+that runs your dataflow per task.
+
+### Define the task RPC schema
+
+Describe the request/reply payloads in a `.capnp` schema and compile it in a
+`build.rs`:
+
+```capnp
+@0xb1f4c0de51a90c77;
+
+struct RiskTask {
+  jobId    @0 :UInt64;
+  payments @1 :List(RiskPayment);
+  # ...
+}
+struct RiskPartial {
+  workerId  @0 :Text;
+  decisions @1 :List(RiskDecision);
+}
+```
+
+```rust build.rs
+fn main() {
+    capnpc::CompilerCommand::new()
+        .src_prefix("schema")
+        .file("schema/risk_rpc.capnp")
+        .run()
+        .expect("compiling risk_rpc.capnp failed (is `capnp` on PATH?)");
+    println!("cargo:rerun-if-changed=schema/risk_rpc.capnp");
+}
+```
+
+Write thin `encode_task` / `decode_partial` helpers around the generated
+bindings (see any showcase crate's `lib.rs` for the full pattern).
+
+### Implement the reply handler
+
+The handler decodes the request, runs the job on the shard, and encodes the
+reply. The `nng_rpc` module supplies the method-tag + status envelope:
+
+```rust
+use nanocap_core::transport::{ReplyHandler, TransportError};
+use nanocap_service_harness::nng_rpc;
+
+struct TaskHandler { worker_id: String }
+
+#[async_trait::async_trait]
+impl ReplyHandler for TaskHandler {
+    async fn handle(&self, req: Bytes) -> Result<Bytes, TransportError> {
+        let Some((method, payload)) = nng_rpc::decode_request(&req) else {
+            return Ok(nng_rpc::err_reply("malformed RPC request"));
+        };
+        if method != METHOD_RISK_TASK {
+            return Ok(nng_rpc::err_reply(&format!("unknown method {method}")));
+        }
+        let task = match decode_task(&payload) {
+            Ok(t) => t,
+            Err(e) => return Ok(nng_rpc::err_reply(&format!("decode: {e}"))),
+        };
+
+        // The dataflow driver future is !Send — run it on a blocking thread.
+        let decisions = match tokio::task::spawn_blocking(move || {
+            run_risk_scoring_blocking(task.payments, task.profiles, task.job_id)
+        }).await {
+            Ok(Ok(d))  => d,
+            Ok(Err(e)) => return Ok(nng_rpc::err_reply(&format!("run: {e}"))),
+            Err(e)     => return Ok(nng_rpc::err_reply(&format!("join: {e}"))),
+        };
+
+        let partial = WorkerPartial { worker_id: self.worker_id.clone(), decisions, /* … */ };
+        Ok(nng_rpc::ok_reply(&encode_partial(&partial)))
+    }
+}
+```
+
+### Bind both surfaces in `main`
+
+```rust
+use nanocap_service_harness::daemon::Daemon;
+use nanocap_transport_nng::NngTransport;
+use nanocap_core::transport::{BindAddr, Transport};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let nng_port = args.nng_port.unwrap_or(args.port + 100);
+
+    // Data plane: NNG RPC server. Keep the handle alive for the process lifetime.
+    let transport = NngTransport::new("");
+    let _rpc = transport.serve_reply(
+        BindAddr(format!("tcp://0.0.0.0:{nng_port}")),
+        Box::new(TaskHandler { worker_id: args.worker_id.clone() }),
+    )?;
+
+    // Lifecycle/membership plane: bind, mount /health + /shutdown, self-register.
+    Daemon {
+        node_id: args.worker_id.clone(),
+        bind_addr: format!("0.0.0.0:{}", args.port),
+        base_url:  format!("http://{}:{}", args.advertise_host, args.port),
+        role: "worker".into(),
+        coordinator: args.coordinator.clone(),
+        nng_endpoint: format!("tcp://{}:{}", args.advertise_host, nng_port),
+    }
+    .serve(axum::Router::new())
+    .await
+}
+```
+
+`Daemon::serve` binds the HTTP server, merges in the lifecycle routes, and spawns
+a **self-registration loop** that retries `POST /nodes/register` until the
+coordinator answers — so workers and the coordinator can start in any order.
+
+## 2. The coordinator
+
+The coordinator mounts the canonical control API, the membership router, and a
+small orchestration API of its own.
+
+```rust
+use nanocap_coordinator::Coordinator;
+use nanocap_core::coord::NodeId;
+use nanocap_service_harness::control::control_api_router;
+use nanocap_service_harness::membership::{membership_router, NodeRegistry};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let coordinator = Coordinator::new_single_replica(NodeId(0));
+    let registry = NodeRegistry::new();
+
+    let showcase = axum::Router::new()
+        .route("/health", axum::routing::get(health))
+        .route("/showcase/jobs", axum::routing::post(submit_job))
+        .with_state(AppState { coordinator: coordinator.clone(), registry: registry.clone(), /* … */ });
+
+    let app = control_api_router(coordinator)      // POST /api/v1/jobs, /plugins/register, …
+        .merge(membership_router(registry))        // POST /nodes/register, GET /nodes
+        .merge(showcase);                          // your orchestration endpoints
+
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:9090").await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+```
+
+### Orchestrate: register, submit, shard, dispatch, merge
+
+Your `/showcase/jobs` handler runs the distribution. The canonical submit path
+(register a plugin artifact, then submit the IR) gives the job a stable id and
+persists it before any worker is tasked:
+
+```rust
+// 1. Register the plugin artifact + submit the IR to the real coordinator.
+register_artifact(&st.coordinator, plugin_id).await?;       // BLAKE3 digest, tier, capabilities
+let job_id = st.coordinator
+    .submit_job(Bytes::from(ir), TenantId(1), PrincipalId(2)).await?.0;
+
+// 2. Shard the input across registered workers (key locality matters — see Concepts).
+let workers = st.registry.list();
+let shards  = shard_by_key(&input, workers.len());
+
+// 3. Dispatch a task to each worker over the NNG data plane.
+let mut partials = Vec::new();
+for (worker, shard) in workers.iter().zip(shards) {
+    let reply = nng_rpc::call(
+        worker.nng_endpoint.clone(), METHOD_TASK,
+        encode_task(&task_for(shard, job_id)),
+        Duration::from_secs(120),
+    ).await?;
+    partials.push(decode_partial(&reply)?);
+}
+
+// 4. Merge the partials and return the result.
+let result = merge(partials);
+```
+
+<Tip>
+  `NodeRegistry` also offers least-loaded selection (`pick_least_loaded_info`)
+  and load counters (`note_dispatch` / `note_completed`) when you want to
+  schedule tasks one at a time rather than fan out to every worker. The MNIST
+  showcase uses this to spread tuning trials across nodes.
+</Tip>
+
+## 3. The driver
+
+The driver waits for the cluster, submits, and consumes the result. The
+service-harness client helpers handle readiness:
+
+```rust
+use nanocap_service_harness::client::{wait_healthy, wait_nodes};
+
+let http = reqwest::Client::new();
+wait_healthy(&http, &coordinator, 30).await?;                 // GET /health
+let workers = wait_nodes(&http, &coordinator, 2, 30).await?;  // GET /nodes >= 2
+
+let result: JobResult = http.post(format!("{coordinator}/showcase/jobs"))
+    .json(&submit_request).send().await?.error_for_status()?.json().await?;
+```
+
+In a showcase the driver then **asserts** the result and sets its exit code; in
+production it's wherever your job submissions originate.
+
+## 4. Package it with Docker
+
+Each showcase ships a Dockerfile (multi-stage: build the binaries, copy into a
+slim runtime), an `entrypoint.sh` that launches the whole topology in one
+container, and a `run_e2e.sh` host helper.
+
+```dockerfile Dockerfile
+FROM rust:1.96-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends cmake capnproto
+WORKDIR /build
+COPY nanocap/ ./nanocap/
+WORKDIR /build/nanocap
+RUN rm -f rust-toolchain.toml rust-toolchain          # MSRV: build with current stable
+RUN cargo build --release --locked -p my-showcase --bins
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
+COPY --from=builder /build/nanocap/target/release/coordinatord /usr/local/bin/
+COPY --from=builder /build/nanocap/target/release/workerd      /usr/local/bin/
+COPY --from=builder /build/nanocap/target/release/driver       /usr/local/bin/
+COPY my-showcase/entrypoint.sh /usr/local/bin/entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+```
+
+```bash entrypoint.sh
+#!/bin/bash
+set -uo pipefail
+coordinatord --port 9090 &
+workerd --worker-id worker-a --port 9101 --coordinator http://127.0.0.1:9090 &
+workerd --worker-id worker-b --port 9102 --coordinator http://127.0.0.1:9090 &
+# The driver waits for readiness, so no sleep is needed. Its exit code is the verdict.
+driver --coordinator http://127.0.0.1:9090 --expected-workers 2
+exit $?
+```
+
+<Warning>
+  Build the image with the **repo root** as context so the builder can see the
+  whole `nanocap/` workspace your showcase crate path-depends on:
+
+  ```bash
+  docker build -f my-showcase/Dockerfile -t my-showcase .
+  ```
+
+  The reference transport needs `cmake` (builds the bundled NNG C library) and
+  `capnproto` (the schema compiler) in the builder stage — both are installed in
+  the Dockerfile above.
+</Warning>
+
+## Multi-host notes
+
+The showcases run every process in **one container** for reproducibility, but
+nothing about the design is single-host:
+
+- Workers advertise a reachable `base_url` (HTTP) and `nng_endpoint` (data
+  plane) at registration — point `--advertise-host` and `--coordinator` at real
+  hostnames to spread across machines.
+- The health monitor (`health::spawn_monitor`) evicts a dead worker and fires an
+  `on_dead` callback so you can reschedule its in-flight work.
+- Shared artifacts (checkpoints, datasets) move through a shared directory in the
+  showcases; swap in a real object store (`nanocap-connector-s3`) for multi-host.
+
+## Putting it together
+
+You now have the full path: [define](/guides/define-jobs) a dataflow, wrap it in
+a worker daemon, stand up a coordinator, and package it. The
+[tutorials](/tutorials/overview) walk through three complete, runnable examples
+of exactly this pattern.

@@ -1,0 +1,186 @@
+---
+title: "Tutorial: real-time payment risk scoring"
+description: "A keyed-state streaming job — per-user sliding windows, validation, and profile enrichment — sharded by user across workers and reassembled in order."
+---
+
+The risk-scoring showcase (`nanocap-e2e-risk`) is a toy fraud/risk streaming
+job: for every payment it emits `ALLOW`, `REVIEW`, `BLOCK`, or `REJECT`. It's the
+nanocap port of a Flink experiment, and it demonstrates the capability that
+defines stream processing — **keyed state with sliding windows** — plus the
+distribution wrinkle that comes with non-additive state.
+
+## Run it
+
+```bash
+./nanocap-e2e-risk/run_e2e.sh
+```
+
+A clean run prints the decision table and:
+
+```text
+all assertions passed:
+  - every decision matches inputs/expected.json (the reference oracle)
+  - cluster output matches the non-engine sequential ground truth
+  - work distributed across 2 workers, user shards disjoint + complete
+
+PAYMENT-RISK SHOWCASE (PAT-SVC-01): PASS
+```
+
+## The rules
+
+For each payment the job applies these toy rules (precedence top to bottom):
+
+| Rule | Decision |
+| ---- | -------- |
+| A required field is missing (e.g. `amount`) | `REJECT` |
+| User profile status is `blocked` | `BLOCK` |
+| `amount > 1000` **and** payment country ≠ home country | `REVIEW` |
+| Same **card** has ≥ 3 payments within 10 minutes | `REVIEW` |
+| Same **user** in ≥ 2 distinct **non-home** countries within 30 minutes | `REVIEW` |
+| Otherwise | `ALLOW` |
+
+<Note>
+  **Why "non-home" countries?** The reference fixture marks `P6` (a user paying
+  from home `US` after one earlier `CN` payment) as `ALLOW`, but a later `CA`
+  payment `P7` as `REVIEW`. Counting *all* distinct countries would flag `P6`
+  too. Counting distinct countries **away from home** is the only reading
+  consistent with the fixture — and the better fraud heuristic. The original
+  experiment's prose was ambiguous; the runnable fixture pins the semantics down.
+</Note>
+
+## The topology
+
+```text
+   risk-driver ──POST /showcase/jobs──▶ risk-coordinatord :9090
+      ▲                                     │  (real Coordinator + control-api)
+      │  JobResult            RiskTask (capnp) over NNG
+      │                                     ├──────────────┐
+      │                                     ▼              ▼
+      └── decisions ◀── RiskPartial ── risk-workerd    risk-workerd
+                                       worker-a         worker-b
+                                         │                │
+        source → map(validate+enrich) → key_by(user) → aggregate(keyed window) → sink
+```
+
+## The job
+
+The dataflow has four real stages. Validation and enrichment are a `map`; the
+windows and rules live in a keyed `aggregate`.
+
+```rust
+let mut job = Job::new().with_id(job_id);
+let source = job.source::<RawPayment, _, _>(move || VecSource::new(payments.clone()), SCHEMA);
+let enriched = source.map(move |raw| enrich(&raw, &profiles), SCHEMA);  // validate + profile
+let keyed = enriched.key_by(|e: &EnrichedPayment| e.user_id.clone());   // shard-by-key inside engine
+let scored = keyed.aggregate(RiskAgg, SCHEMA, 1);
+let _sink = scored.sink(/* CollectSink<RiskState> */);
+```
+
+### Keyed sliding windows
+
+The aggregate keeps a per-user accumulator — recent card payments and recent
+country visits — and prunes each by event time on every record:
+
+```rust
+#[async_trait::async_trait]
+impl AggregateFn<String, EnrichedPayment, RiskState> for RiskAgg {
+    async fn aggregate(&self, _user: &String, prev: Option<RiskState>, ep: EnrichedPayment)
+        -> Result<RiskState, OperatorError>
+    {
+        let mut acc = prev.map(|s| s.acc).unwrap_or_default();
+        let decision = evaluate(&mut acc, &ep);   // prune windows, apply rules
+        Ok(RiskState { acc, decision })            // state AND emitted decision
+    }
+}
+```
+
+<Tip>
+  Notice the aggregate output `RiskState` carries **both** the accumulator
+  (stored as keyed state) **and** the decision (read by the sink). This is the
+  pattern from [Define a job](/guides/define-jobs#keyed-aggregation) for carrying
+  richer state than you emit — the sink just lifts out `state.decision`.
+</Tip>
+
+Enrichment resolves the profile **in effect at the payment's event time** (the
+latest profile record with `updated_at <= event_time`), so a changing dimension
+works: user `U3` starts `blocked` (→ `P5 = BLOCK`), its profile flips to `active`
+at 10:06, and the later `P9` resolves the newer profile (→ `ALLOW`).
+
+## The distribution — shard by key
+
+Per-user windows are **not** additively mergeable, so you can't shard arbitrarily
+like word count. The coordinator shards **by user** so each user's full history —
+and therefore its card and country windows — stays on one worker:
+
+<Steps>
+  <Step title="Shard distinct users round-robin">
+    `shard_users(users, worker_count)` assigns sorted user ids round-robin, so
+    both workers get a non-empty, disjoint set of users. (In the fixture each
+    card belongs to one user, so card velocity stays intact too.)
+  </Step>
+  <Step title="Send each worker its users' payments, in order">
+    The coordinator filters the ordered payment stream per shard and sends a
+    `RiskTask` (the user's payments + the full profile table) over NNG.
+  </Step>
+  <Step title="Run the dataflow per shard">
+    Each worker runs `run_risk_scoring` over its shard and returns one decision
+    per payment.
+  </Step>
+  <Step title="Reassemble in arrival order">
+    Because users are disjoint across workers, merging is a **reorder, not a
+    reduce**: `merge_partials` sorts all decisions back into the original payment
+    order.
+  </Step>
+</Steps>
+
+## The fixture and expected output
+
+Profiles: `U1`/`U2` active US, `U3` blocked US (→ active at 10:06). Payments
+`P1..P9` (`P8` omits `amount`):
+
+| Event | | Decision | Why |
+| ----- | --- | -------- | --- |
+| P1, P2 | U1 C1 small US | `ALLOW` | clean |
+| P3 | U1 C1 $70 US 10:03 | `REVIEW` | 3rd C1 payment within 10 min (keyed state) |
+| P4 | U2 C2 $1500 CN 10:04 | `REVIEW` | high amount outside home country |
+| P5 | U3 C3 $20 US 10:05 | `BLOCK` | profile status blocked (enrichment) |
+| P6 | U2 C2 $30 US 10:06 | `ALLOW` | back home; only 1 non-home country so far |
+| P7 | U2 C2 $40 CA 10:07 | `REVIEW` | 2 non-home countries / 30 min (+ C2 velocity) |
+| P8 | U1 missing `amount` | `REJECT` | validation; job does not crash |
+| P9 | U3 C3 $20 US 10:09 | `ALLOW` | profile updated to active at 10:06 |
+
+## What the driver verifies
+
+Three independent checks:
+
+1. **Reference oracle** — every decision matches `inputs/expected.json`, the
+   hand-authored expectation from the experiment plan.
+2. **Sequential ground truth** — the cluster output equals `score_stream`, a
+   non-engine sequential scorer over the full ordered stream. This catches any
+   sharding/ordering/transport bug.
+3. **Distribution** — one partial per worker, user shards non-empty, pairwise
+   disjoint, and their union equals all users in the stream.
+
+## Scope
+
+<Check>
+  **Proves:** real keyed sliding-window state in the dataflow engine, validation
+  + event-time profile enrichment, shard-by-key distribution with ordered
+  reassembly, control-plane submit with artifact references, and the NNG +
+  Cap'n Proto data plane.
+</Check>
+
+<Warning>
+  **Does not claim** (the headline tests of the *Flink* version): event-time
+  watermarks / out-of-order reordering, and checkpoint recovery after a worker
+  crash. Windows use causal `[t-window, t]` pruning in arrival order; the fixture
+  is in-order. Inputs are a bounded batch over HTTP, not a continuous Kafka
+  topic.
+</Warning>
+
+**Where the code lives:** `nanocap/crates/nanocap-showcase-risk` (dataflow, rule
+engine, codec, three binaries) and `nanocap-e2e-risk/` (Docker harness, the
+fixture in `inputs/`).
+
+Next: [MNIST lifecycle](/tutorials/mnist) — beyond a single dataflow to a
+multi-role ML platform with autoscaling and fault tolerance.

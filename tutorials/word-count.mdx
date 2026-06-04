@@ -1,0 +1,170 @@
+---
+title: "Tutorial: distributed word count"
+description: "Shard text files across two worker processes, run a real key_by → aggregate dataflow on each, and merge the per-word counts — the smallest end-to-end nanocap job."
+---
+
+The word-count showcase (`nanocap-e2e-docker`) is the smallest distributed job
+on nanocap. It establishes the **submit-and-distribute** pattern: a coordinator
+shards inputs across workers, each worker runs the real dataflow engine on its
+shard, and the coordinator merges the partials. It maps to PAT-SVC-01
+(coordinator API job submit with artifact references).
+
+## Run it
+
+```bash
+./nanocap-e2e-docker/run_e2e.sh
+```
+
+A clean run prints:
+
+```text
+job <id> result: 73 distinct words, 123 total occurrences, 2 partials
+all assertions passed:
+  - distinct word count matches ground truth (73)
+  - per-word totals match ground truth
+  - work distributed across 2 workers, shards disjoint + complete
+
+PAT-SVC-01 SHOWCASE: PASS
+```
+
+and exits `0`.
+
+## The topology
+
+One container runs a coordinator control-plane service and two worker daemons.
+
+```text
+   showcase-driver ──POST /showcase/jobs──▶ coordinatord :9090
+        ▲                                       │  (real Coordinator + control-api)
+        │  result                               │
+        │                       POST /task (file shard, NNG + Cap'n Proto)
+        │                                       ├──────────┐
+        │                                       ▼          ▼
+        └──── merged result ◀── partial ── workerd      workerd
+                                           worker-a     worker-b
+                                             │            │
+                          nanocap Job:  source → key_by(word) → aggregate(count) → sink
+```
+
+| Process | Binary | Role |
+| ------- | ------ | ---- |
+| Control plane | `coordinatord` | Canonical `nanocap-control-api` + a `/showcase/*` API that registers a plugin artifact, submits the IR, shards files, and merges counts. |
+| Worker A / B | `workerd` | Self-registers, then on each NNG task runs the word-count dataflow over its file shard. |
+| Verifier | `showcase-driver` | Waits for the cluster, submits the job, and asserts the merged result against an independent ground truth. |
+
+## The job
+
+Each worker runs a real `source → key_by → aggregate → sink` dataflow over its
+file shard. The aggregate maintains a per-word running count in keyed state:
+
+```rust
+struct WordCountAgg;
+
+#[async_trait::async_trait]
+impl AggregateFn<String, String, WordCount> for WordCountAgg {
+    async fn aggregate(&self, key: &String, prev: Option<WordCount>, _v: String)
+        -> Result<WordCount, OperatorError>
+    {
+        let count = prev.map_or(0, |w| w.count) + 1;
+        Ok(WordCount { word: key.clone(), count })
+    }
+}
+```
+
+```rust
+let mut job = Job::new().with_id(job_id);
+let source = job.source::<String, _, _>(move || VecSource::new(words.clone()), SCHEMA);
+let keyed = source.key_by(|w: &String| w.clone());     // key by the word
+let aggregated = keyed.aggregate(WordCountAgg, SCHEMA, 1);
+let _sink = aggregated.sink(/* CollectSink */);
+let report = MiniCluster::new(1).submit_and_run(job.submit(&opts)?).await?;
+```
+
+This is the worked example from [Define a job](/guides/define-jobs#full-example).
+`WordCount` carries the word alongside its count because the sink sees only the
+payload, not the routing key — so the aggregate stamps the word onto each emitted
+value.
+
+## The distribution
+
+This job's results are **additive** — counts from disjoint file sets just sum —
+so distribution is simple:
+
+<Steps>
+  <Step title="Register + submit">
+    On `POST /showcase/jobs`, the coordinator registers a word-count plugin
+    artifact (real BLAKE3 digest, tier, capabilities) and submits the IR to the
+    real `Coordinator`, getting a stable `job_id` — the PAT-SVC-01 path.
+  </Step>
+  <Step title="Shard by file">
+    Files are assigned **round-robin** across the registered workers. Each worker
+    gets a disjoint, non-empty subset.
+  </Step>
+  <Step title="Dispatch over NNG">
+    The coordinator sends each worker a `TaskAssignment` (Cap'n Proto) over the
+    NNG data plane; the worker tokenizes its files, runs the dataflow, and
+    replies with a `PartialResult` (`word → count`).
+  </Step>
+  <Step title="Merge by sum">
+    The coordinator sums the partial maps into the final `word → count`.
+  </Step>
+</Steps>
+
+```rust
+let shards = shard_files(&input_files, workers.len());   // round-robin
+for (worker, files) in workers.iter().zip(shards) {
+    let reply = nng_rpc::call(worker.nng_endpoint.clone(), METHOD_TASK,
+        encode_task(&TaskAssignment { job_id, files }), TIMEOUT).await?;
+    partials.push(decode_partial(&reply)?);
+}
+let merged = merge_counts(partials.iter().map(|p| p.counts.clone()));
+```
+
+## What the driver verifies
+
+The driver computes a **ground truth** independently — a plain `BTreeMap` count
+with no dataflow engine — and asserts:
+
+- distinct word count matches;
+- every per-word total matches;
+- the work was **distributed**: one partial per worker, shards pairwise
+  disjoint, and their union equals the full input set.
+
+It also exercises the **canonical** control endpoint directly, asserting
+`POST /api/v1/jobs` returns `201` with a stable `job_id` and `submitted` status.
+
+## Drive it by hand
+
+```bash
+docker run --rm -p 9090:9090 nanocap-wordcount-e2e   # exposes the coordinator
+```
+
+```bash
+curl localhost:9090/nodes
+curl -XPOST localhost:9090/showcase/jobs \
+  -H 'content-type: application/json' \
+  -d '{"input_files":["/opt/nanocap/inputs/alpha.txt","/opt/nanocap/inputs/beta.txt"]}'
+```
+
+## Scope
+
+<Check>
+  **Proves:** control-plane submit with artifact references, real per-worker
+  dataflow with keyed state, cross-process NNG + Cap'n Proto task dispatch, and
+  correct distribution against an independent ground truth.
+</Check>
+
+<Warning>
+  **Does not claim:** multi-host execution, worker-crash/failover, the full
+  plugin-tier matrix (the operator runs as a trusted in-binary Rust operator),
+  or the digest/capability rejection paths. The job API and membership ride
+  HTTP/JSON; only task dispatch rides the reference transport.
+</Warning>
+
+**Where the code lives:** `nanocap/crates/nanocap-showcase-wordcount` (dataflow,
+DTOs, codec, three binaries) and `nanocap-e2e-docker/` (Docker harness, sample
+inputs).
+
+Next: [payment risk scoring](/tutorials/risk-scoring) — the same pattern, but
+with non-additive **keyed sliding-window state** that forces a shard-by-key
+strategy.
