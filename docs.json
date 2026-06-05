@@ -18,10 +18,20 @@
         ]
       },
       {
+        "group": "Concepts",
+        "pages": [
+          "concepts/overview",
+          "concepts/coordinator",
+          "concepts/worker-daemon",
+          "concepts/job",
+          "concepts/operators-and-state",
+          "concepts/control-and-data-plane"
+        ]
+      },
+      {
         "group": "Guides",
         "pages": [
           "guides/setup",
-          "guides/concepts",
           "guides/define-jobs",
           "guides/deploy-jobs"
         ]
@@ -31,6 +41,7 @@
         "pages": [
           "tutorials/overview",
           "tutorials/word-count",
+          "tutorials/cdc-etl",
           "tutorials/risk-scoring",
           "tutorials/mnist"
         ]
@@ -46,6 +57,12 @@
       ]
     }
   },
+  "redirects": [
+    {
+      "source": "/guides/concepts",
+      "destination": "/concepts/overview"
+    }
+  ],
   "logo": {
     "light": "/logo/light.svg",
     "dark": "/logo/dark.svg"

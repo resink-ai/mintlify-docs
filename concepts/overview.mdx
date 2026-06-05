@@ -1,0 +1,133 @@
+---
+title: "Concepts overview"
+description: "The nanocap mental model — two planes, three processes, and the line between what you build and what the runtime manages — plus where to manage each concept."
+---
+
+A nanocap deployment has **two planes** and **three kinds of process**.
+Understanding how they fit together — and, crucially, **which pieces you write
+versus which the runtime manages for you** — makes the [Guides](/guides/define-jobs)
+and [Tutorials](/tutorials/overview) click into place.
+
+## The big picture
+
+```text
+        ┌──────────────────────── control plane (HTTP / JSON) ────────────────────────┐
+        │                                                                              │
+   driver / client ──submit job──▶  coordinator  ◀──register──  worker daemons         │
+        ▲                              │  (Coordinator +              │  (membership)   │
+        │  result                      │   control-api)               │                │
+        └──────────────────────────────┘                              │                │
+                                       └──── dispatch task ───────────▶│                │
+                                              (NNG + Cap'n Proto, the data plane)       │
+                                                                       ▼                │
+                                                          real dataflow engine per shard│
+        └──────────────────────────────────────────────────────────────────────────────┘
+```
+
+## What you build vs. what the runtime manages
+
+This split is the most important thing to internalize. You write the
+**job-specific logic and the orchestration policy**; nanocap manages the
+**mechanism** — compilation, keyed-state load/store, operator execution, the
+control API, membership, and the transport envelope.
+
+| You build | nanocap manages |
+| --------- | --------------- |
+| The **job** — operators (`source`/`map`/`key_by`/`aggregate`/`sink`) and your record types | **Compilation** of the graph and the schema/version/registration checks at `submit` |
+| The **business logic** inside each operator (validate, enrich, fold) | **Keyed-state** load/store around every record; routing same-key records to one instance |
+| The **`StateValue`** encode/decode for your types | The in-process **execution engine** (`MiniCluster`) that drives operators to completion |
+| The **task RPC schema** (`.capnp`) + thin encode/decode helpers | The **transport** (`NngTransport`) and the **RPC envelope** (method tag + status) |
+| The **orchestration policy** — how to shard, dispatch, and merge | The **control API** (`POST /api/v1/jobs`, plugin registry) and **membership** (`/nodes`) |
+| The **driver** that submits and consumes the result | **Daemon bootstrap**, `/health`, `/shutdown`, and the self-registration retry loop |
+
+<Tip>
+  Rule of thumb: if it's *policy* (which rule fires, how to shard a stream),
+  it's yours. If it's *mechanism* (how state is persisted, how the graph runs,
+  how a task crosses the wire), the runtime owns it. The
+  [Tutorials](/tutorials/overview) build a showcase from scratch and call out
+  this line at every step.
+</Tip>
+
+## The two planes
+
+<CardGroup cols={2}>
+  <Card title="Control plane (HTTP / JSON)" icon="sliders">
+    The human/operational surface: submit jobs, register plugin artifacts, list
+    and health-check workers. Served by the **coordinator**. Ergonomic and easy
+    to `curl`.
+  </Card>
+  <Card title="Data plane (NNG + Cap'n Proto)" icon="bolt">
+    The hot path: the coordinator dispatches task shards to workers and they
+    reply, over a fast, zero-copy transport. See
+    [Control vs. data plane](/concepts/control-and-data-plane).
+  </Card>
+</CardGroup>
+
+Splitting them is deliberate: the operational surface stays in readable
+HTTP/JSON, while record/task exchange rides the fast transport.
+
+## The concepts, and where to manage each
+
+<CardGroup cols={2}>
+  <Card title="Coordinator" icon="tower-broadcast" href="/concepts/coordinator">
+    The control-plane process. What it is, how to deploy one, and how to submit
+    jobs / list workers by `curl`.
+  </Card>
+  <Card title="Worker daemon" icon="server" href="/concepts/worker-daemon">
+    Runs the dataflow per shard. How to start one, how it self-registers, and
+    how to verify it joined the cluster.
+  </Card>
+  <Card title="Job" icon="diagram-project" href="/concepts/job">
+    A typed dataflow graph. How to define one programmatically, compile it, and
+    submit it through the control API.
+  </Card>
+  <Card title="Operators & keyed state" icon="key" href="/concepts/operators-and-state">
+    The operator catalog, how keyed state works, and how distribution has to
+    preserve key locality.
+  </Card>
+  <Card title="Control vs. data plane" icon="network-wired" href="/concepts/control-and-data-plane">
+    The HTTP control surface, the NNG + Cap'n Proto data plane, and how to
+    interact with each.
+  </Card>
+  <Card title="Plugins & the lean core" icon="puzzle-piece" href="#plugins-and-the-lean-core">
+    What's core, what's a plugin, and what the showcases prove vs. leave designed.
+  </Card>
+</CardGroup>
+
+## The three processes
+
+| Process | Crate seam | Responsibility |
+| ------- | ---------- | -------------- |
+| **Coordinator** | `Coordinator` + `control_api_router` + `membership_router` | Accept submissions, track workers, distribute work, collect results. |
+| **Worker daemon** | `service-harness::Daemon` + an NNG `ReplyHandler` | Self-register, then run the real dataflow engine on each task shard. |
+| **Driver / client** | `service-harness::client` helpers | Submit the job and (in a showcase) verify the result. |
+
+All three are **separate OS processes**. No in-process library call crosses the
+coordinator↔worker boundary — every arrow in the diagram is a real network hop.
+
+## Keyed state and distribution
+
+nanocap state is **keyed only**: an `aggregate` operator maintains one
+accumulator per key, and the runtime drives the load/store around each record.
+That is what lets you compute running counts, sliding windows, or any per-entity
+state. Because keyed state lives per partition, **how you distribute work has to
+preserve key locality** — see [Operators & keyed state](/concepts/operators-and-state).
+
+## Plugins and the lean core
+
+Streaming features other systems bake in are **plugins** in nanocap: watermarks
+(`nanocap-plugin-watermark`), windowing (`nanocap-windows`), checkpointing
+(`nanocap-plugin-checkpoint`), and connectors (`nanocap-connector-kafka`, `-s3`,
+`-iceberg`). The core defines the protocol; plugins implement the policy. The
+showcases use a focused subset.
+
+<Info>
+  **What the showcases prove vs. what's designed.** The tutorials run real
+  dataflow, real keyed state, real cross-process distribution, and the real
+  control plane. Event-time watermarking and checkpoint recovery are designed and
+  have plugin crates, but are **not yet wired into the showcases** — each
+  tutorial's "Scope" section is explicit about this.
+</Info>
+
+Next: [Coordinator](/concepts/coordinator), or jump to
+[Define a job](/guides/define-jobs) to start writing code.

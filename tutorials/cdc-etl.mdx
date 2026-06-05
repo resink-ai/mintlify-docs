@@ -1,0 +1,488 @@
+---
+title: "Tutorial: build a streaming CDC-ETL job from scratch"
+description: "A hand-held, end-to-end build: turn raw CDC change events into a clean, deduplicated, enriched table on nanocap — writing every part yourself and seeing exactly what the runtime manages for you."
+---
+
+This tutorial builds the **CDC-ETL showcase** (`nanocap-showcase-cdc`) from an
+empty crate. Unlike a "here's the finished code" walkthrough, we build it the way
+you would: scaffold the crate, define the data, write the streaming logic, wrap
+it in a worker and a coordinator, and run it across processes — pausing at each
+step to mark **what you write** versus **what nanocap manages**.
+
+The job is a production-flavored CDC pipeline: consume change events for two
+tables (`orders` and `users`), clean and **deduplicate** them, keep the **latest
+version** of each order, apply **create/update/delete** semantics, **enrich**
+each order with the user profile in effect at its event time, and materialize a
+final `order_enriched` table.
+
+```text
+cdc_users  ──────────────────────────────┐ (dimension, resolved by event time)
+                                          ▼
+cdc_orders → parse → validate → key_by(order_id) → keyed CDC fold → order_enriched
+                        │                            (dedup, latest-seq, delete)
+                        ▼
+                  bad_cdc_events
+```
+
+<Tip>
+  Prefer to read the finished result first? Run it:
+  `./nanocap-e2e-cdc/run_e2e.sh`. Then come back and build it. The
+  [Concepts](/concepts/overview) section is the reference for every term used
+  here.
+</Tip>
+
+## What you'll build vs. what nanocap manages
+
+Keep this split in mind throughout — it's the whole point of the tutorial.
+
+| You write | nanocap manages |
+| --------- | --------------- |
+| The record types + their `StateValue` codecs | Persisting keyed state and handing you `prev` on every record |
+| `validate` + `enrich` (the `map` body) | Running the `map` operator over the stream |
+| The CDC fold (`apply_cdc`) inside an `aggregate` | Routing same-order records to one instance; load/store of per-order state |
+| The `.capnp` task schema + encode/decode | The NNG transport and the RPC envelope |
+| The shard/dispatch/merge policy in the coordinator | The control API, plugin registry, and membership |
+| The driver that submits + verifies | Daemon bootstrap, `/health`, self-registration |
+
+## Step 0 — Scaffold the crate
+
+Create a crate in the workspace with a library, three binaries, and a build
+script that compiles the Cap'n Proto schema:
+
+```toml Cargo.toml
+[package]
+name = "nanocap-showcase-cdc"
+edition.workspace = true
+version = "0.1.0"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cdc-coordinatord"
+path = "src/bin/coordinatord.rs"
+[[bin]]
+name = "cdc-workerd"
+path = "src/bin/workerd.rs"
+[[bin]]
+name = "cdc-driver"
+path = "src/bin/showcase_driver.rs"
+
+[dependencies]
+nanocap-api = { path = "../nanocap-api" }
+nanocap-state = { path = "../nanocap-state" }
+nanocap-minicluster = { path = "../nanocap-minicluster" }
+nanocap-coordinator = { path = "../nanocap-coordinator" }
+nanocap-control-api = { path = "../nanocap-control-api" }
+nanocap-service-harness = { path = "../nanocap-service-harness" }
+nanocap-transport-nng = { path = "../nanocap-transport-nng" }
+async-trait = "0.1"; bytes = "1"; serde = "1"; serde_json = "1"
+anyhow = "1"; clap = "4"; capnp = "0.21"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+axum = "0.7"; reqwest = { version = "0.12", features = ["json"] }
+
+[build-dependencies]
+capnpc = "0.21"
+```
+
+```rust build.rs
+fn main() {
+    capnpc::CompilerCommand::new()
+        .src_prefix("schema")
+        .file("schema/cdc_rpc.capnp")
+        .run()
+        .expect("compiling cdc_rpc.capnp failed (is `capnp` on PATH?)");
+    println!("cargo:rerun-if-changed=schema/cdc_rpc.capnp");
+}
+```
+
+<Note>
+  The build needs `cmake` (NNG) and `capnproto` (the schema compiler) on `PATH`.
+  See [Set up nanocap](/guides/setup). We'll write the `.capnp` file in Step 6.
+</Note>
+
+## Step 1 — Model the data
+
+CDC events arrive as JSON. We keep two layers: **input DTOs** (lenient — a
+malformed event must still parse so we can quarantine it, not crash) and
+**logic-layer types** with timestamps resolved to epoch millis.
+
+```rust
+/// Lenient input: every order field is optional so a bad event still parses.
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct OrderAfter {
+    #[serde(default)] pub order_id: String,
+    #[serde(default)] pub user_id: String,
+    #[serde(default)] pub amount: Option<f64>,
+    #[serde(default)] pub currency: Option<String>,
+    #[serde(default)] pub order_status: Option<String>,
+}
+
+/// A parsed order CDC event — the dataflow source element.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct CdcOrderEvent {
+    pub op: String,            // "c" | "u" | "d"
+    pub pk: String,            // order_id (the routing/shard key)
+    pub event_id: String,      // dedup key
+    pub source_ts_ms: i64,     // business/source time
+    pub seq: i64,              // version — latest seq wins
+    pub after: Option<OrderAfter>,
+}
+```
+
+### Make your types storable: `StateValue`
+
+Every value that flows on an edge **or** is stored as keyed state must implement
+`StateValue` — encode/decode to bytes. The showcase bridges `serde` with a tiny
+macro:
+
+```rust
+macro_rules! json_state_value {
+    ($t:ty) => {
+        impl StateValue for $t {
+            fn encode(&self) -> Bytes { Bytes::from(serde_json::to_vec(self).unwrap()) }
+            fn decode(b: &[u8]) -> Result<Self, StateError> {
+                serde_json::from_slice(b).map_err(|e| StateError::Backend(format!("decode: {e}")))
+            }
+        }
+    };
+}
+json_state_value!(CdcOrderEvent);     // source element
+json_state_value!(EnrichedOrderEvent); // map output / aggregate input
+json_state_value!(OrderState);         // aggregate state
+```
+
+<Note>
+  **You write** `StateValue`; **nanocap manages** calling `encode`/`decode` at
+  the right moments — when a record crosses an edge and when keyed state is
+  persisted. See [Define a job → StateValue](/guides/define-jobs#record-types-implement-statevalue).
+</Note>
+
+## Step 2 — Validation and enrichment (the `map`)
+
+This is pure logic — no engine, no state — so it's easy to unit-test and is
+shared by both the dataflow and a sequential ground-truth scorer. `enrich`
+validates the event and, for a valid upsert, attaches the user profile **in
+effect at the order's event time**:
+
+```rust
+pub fn enrich(ev: &CdcOrderEvent, users: &[UserRecord]) -> EnrichedOrderEvent {
+    if let Some(reason) = validate(ev) {        // missing pk / order_id / amount / currency
+        return EnrichedOrderEvent { valid: false, reject_reason: Some(reason),
+            key: ev.event_id.clone(), /* … singleton key so bad events never collide … */ };
+    }
+    if ev.op == "d" {                           // a delete is valid but carries no row
+        return EnrichedOrderEvent { valid: true, deleted: true,
+            key: ev.pk.clone(), order_id: ev.pk.clone(), /* … */ };
+    }
+    let after = ev.after.clone().unwrap_or_default();
+    // Resolve the user version with updated_at <= the order's event time.
+    let user = users.iter()
+        .filter(|u| u.user_id == after.user_id && u.updated_at_ms <= ev.source_ts_ms)
+        .max_by_key(|u| u.updated_at_ms);
+    EnrichedOrderEvent { valid: true, deleted: false, key: after.order_id.clone(),
+        user_name: user.map(|u| u.name.clone()).unwrap_or_default(), /* … */ }
+}
+```
+
+<Tip>
+  **Why event-time resolution?** A user's profile can change (`U2` moves
+  `CA → US`). Resolving by event time makes enrichment deterministic regardless
+  of the order events' arrival order — the same approach the
+  [risk-scoring](/tutorials/risk-scoring) tutorial uses for its changing profile
+  dimension. The full users table is handed to every worker, so this is a local
+  lookup.
+</Tip>
+
+## Step 3 — The CDC fold (the heart, in an `aggregate`)
+
+Here's where keyed state earns its keep. The accumulator remembers, **per
+order**: which `event_id`s it has seen (dedup), the highest `seq` accepted
+(out-of-order safety), the current row, and whether it's been deleted.
+
+```rust
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct OrderAccumulator {
+    pub seen_events: BTreeSet<String>,   // dedup
+    pub max_seq: Option<i64>,            // latest-seq-wins
+    pub row: Option<OrderRow>,           // current materialized row
+    pub deleted: bool,                   // tombstone
+}
+
+/// Fold one enriched event into the per-order accumulator. Pure given (acc, ev).
+pub fn apply_cdc(acc: &mut OrderAccumulator, ev: &EnrichedOrderEvent) -> Option<BadRecord> {
+    if !ev.valid {                                   // → bad_cdc_events, job does NOT crash
+        return Some(BadRecord { event_id: ev.event_id.clone(), reason: /* … */ });
+    }
+    if acc.seen_events.contains(&ev.event_id) { return None; }   // duplicate → drop
+    acc.seen_events.insert(ev.event_id.clone());
+    if let Some(max) = acc.max_seq {
+        if ev.seq <= max { return None; }            // older/out-of-order seq → ignore
+    }
+    acc.max_seq = Some(ev.seq);
+    if ev.deleted { acc.deleted = true; acc.row = None; }        // physical delete
+    else { acc.deleted = false; acc.row = Some(/* build OrderRow from ev */); } // upsert
+    None
+}
+```
+
+Now drop that pure function into an `AggregateFn`. This is the **only** glue
+between your logic and the engine:
+
+```rust
+struct OrderAgg;
+
+#[async_trait::async_trait]
+impl AggregateFn<String, EnrichedOrderEvent, OrderState> for OrderAgg {
+    async fn aggregate(&self, key: &String, prev: Option<OrderState>, value: EnrichedOrderEvent)
+        -> Result<OrderState, OperatorError>
+    {
+        let mut acc = prev.map(|s| s.acc).unwrap_or_default();  // runtime handed you prior state
+        let bad = apply_cdc(&mut acc, &value);                   // your fold
+        Ok(OrderState { key: key.clone(), acc, bad })            // runtime stores this, keyed
+    }
+}
+```
+
+<Note>
+  **You write** `apply_cdc` and the four-line `aggregate`. **nanocap manages**
+  everything around it: it routes every event for one `order_id` to the same
+  aggregate instance, loads `prev` from the keyed-state backend, and stores your
+  returned `OrderState` back — once per record. You never touch a state store.
+  See [Operators & keyed state](/concepts/operators-and-state).
+</Note>
+
+## Step 4 — Assemble the dataflow
+
+Chain the operators into a [job](/concepts/job) and run it through `MiniCluster`.
+The output type `OrderState` carries both the accumulator (stored as state) and
+any bad record; after the run we reduce the per-event states to the final table.
+
+```rust
+pub async fn run_cdc_etl(orders: Vec<CdcOrderEvent>, users: Vec<UserRecord>, job_id: u64)
+    -> anyhow::Result<CdcOutput>
+{
+    let (sink, buf) = CollectSink::<OrderState>::new();
+    let users = Arc::new(users);
+
+    let mut job = Job::new().with_id(job_id);
+    let source = job.source::<CdcOrderEvent, _, _>(move || VecSource::new(orders.clone()), SCHEMA);
+    let enriched = source.map(move |raw| enrich(&raw, &users), SCHEMA);     // Step 2
+    let keyed = enriched.key_by(|e: &EnrichedOrderEvent| e.key.clone());    // by order_id
+    let aggregated = keyed.aggregate(OrderAgg, SCHEMA, 1);                  // Step 3
+    let _sink = aggregated.sink(/* CollectSink<OrderState> */);
+
+    let report = MiniCluster::new(1).submit_and_run(job.submit(&compile_opts())?).await?;
+    anyhow::ensure!(report.all_clean(), "job did not finish cleanly");
+
+    // Reduce per-event states → last state per key → final rows + bad list.
+    Ok(materialize(buf))
+}
+```
+
+<Warning>
+  **The `!Send` driver.** The DSL builder uses `Rc`, so the driver future is
+  `!Send`. To call this from an async server handler (the worker's NNG handler),
+  wrap a blocking variant in `spawn_blocking` — exactly as
+  [Define a job](/guides/define-jobs#the-send-driver-caveat) describes.
+</Warning>
+
+## Step 5 — Shard by order key
+
+A per-order CDC fold is **not** additively mergeable, so we can't shard
+arbitrarily. We shard **by `pk` (order_id)** so every event of one order — its
+create, updates, duplicates, and delete — lands on one worker:
+
+```rust
+pub fn distinct_keys(orders: &[CdcOrderEvent]) -> Vec<String> { /* sorted unique pks */ }
+pub fn shard_keys(keys: &[String], n: usize) -> Vec<BTreeSet<String>> { /* round-robin */ }
+pub fn orders_for_keys(orders: &[CdcOrderEvent], keys: &BTreeSet<String>) -> Vec<CdcOrderEvent> { /* filter */ }
+
+/// Workers own disjoint order keys, so merging is a UNION, not a reduce.
+pub fn merge_partials(partials: &[WorkerPartial]) -> (Vec<OrderRow>, Vec<BadRecord>) { /* … */ }
+```
+
+<Tip>
+  This is the same rule the [risk-scoring](/tutorials/risk-scoring) tutorial hits:
+  per-key state forces shard-by-key. The
+  [Operators & keyed state](/concepts/operators-and-state#distribution-must-preserve-key-locality)
+  concept page is the general statement.
+</Tip>
+
+## Step 6 — The task RPC schema
+
+The coordinator dispatches a shard to a worker over the data plane. Describe the
+payloads in Cap'n Proto; `build.rs` (Step 0) compiles it:
+
+```capnp schema/cdc_rpc.capnp
+@0xc7d3e1a2b4965f08;
+
+struct CdcTask {
+  jobId  @0 :UInt64;
+  users  @1 :List(CdcUser);    # the full dimension (broadcast to every shard)
+  orders @2 :List(CdcOrder);   # this worker's order shard, in arrival order
+}
+struct CdcPartial {
+  workerId @0 :Text;
+  orderIds @1 :List(Text);     # the order keys this worker owned
+  rows     @2 :List(OrderRow); # its slice of order_enriched
+  bad      @3 :List(BadRecord);
+}
+```
+
+Write thin `encode_task` / `decode_partial` helpers around the generated
+bindings (mechanical — see the showcase crate's `lib.rs`).
+
+<Note>
+  **You write** the schema and the encode/decode. **nanocap manages** the
+  transport and the method-tag/status envelope — see
+  [Control vs. data plane](/concepts/control-and-data-plane).
+</Note>
+
+## Step 7 — The worker daemon
+
+Two surfaces: an NNG reply handler (data plane) that runs the job per shard, and
+the HTTP `Daemon` (control plane) that self-registers and serves `/health`.
+
+```rust
+#[async_trait::async_trait]
+impl ReplyHandler for TaskHandler {
+    async fn handle(&self, req: Bytes) -> Result<Bytes, TransportError> {
+        let (_method, payload) = nng_rpc::decode_request(&req).unwrap();
+        let task = decode_task(&payload)?;
+        let out = tokio::task::spawn_blocking(move || {
+            run_cdc_etl_blocking(task.orders, task.users, task.job_id)  // Step 4, blocking
+        }).await??;
+        Ok(nng_rpc::ok_reply(&encode_partial(&out.into_partial(/* worker_id */))))
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let transport = NngTransport::new("");
+    let _rpc = transport.serve_reply(BindAddr(/* tcp://0.0.0.0:9201 */), Box::new(TaskHandler { /* … */ }))?;
+    Daemon { /* node_id, ports, coordinator, nng_endpoint */ }.serve(axum::Router::new()).await
+}
+```
+
+`Daemon::serve` binds HTTP, mounts `/health` + `/shutdown`, and **retries
+registration until the coordinator answers** — so processes can start in any
+order. Full pattern: [Worker daemon](/concepts/worker-daemon).
+
+## Step 8 — The coordinator
+
+Mount the canonical control API + membership, then add a `/showcase/jobs` route
+that does **register → submit → shard → dispatch → merge**:
+
+```rust
+async fn submit_showcase_job(State(st): State<AppState>, Json(req): Json<SubmitCdcJob>)
+    -> Result<Json<JobResult>, ApiError>
+{
+    let users  = parse_users(&req.users)?;
+    let orders = parse_orders(&req.orders)?;
+
+    register_cdc_artifact(&st.coordinator, plugin_id).await?;     // BLAKE3 digest, tier, caps
+    let job_id = st.coordinator
+        .submit_job(Bytes::from(serde_json::to_vec(&req)?), TenantId(1), PrincipalId(2)).await?.0;
+
+    let shards = shard_keys(&distinct_keys(&orders), st.registry.list().len());  // Step 5
+    let mut partials = Vec::new();
+    for (worker, shard) in st.registry.list().iter().zip(shards) {
+        let task = CdcTask { job_id, users: users.clone(), orders: orders_for_keys(&orders, &shard) };
+        let reply = nng_rpc::call(worker.nng_endpoint.clone(), METHOD_CDC_TASK,
+                                  encode_task(&task), TIMEOUT).await?;          // data plane
+        partials.push(decode_partial(&reply)?);
+    }
+    let (rows, bad) = merge_partials(&partials);                                // union
+    Ok(Json(JobResult { job_id, rows, bad, partials }))
+}
+```
+
+<Note>
+  **You write** the shard/dispatch/merge policy. **nanocap manages** the
+  `Coordinator` (compile gate, plugin registry, stable job ids) and the
+  membership router you `merge` in. See [Coordinator](/concepts/coordinator).
+</Note>
+
+## Step 9 — The driver (submit + verify)
+
+The driver waits for the cluster, submits, and **asserts** — its exit code is the
+verdict. It checks the result three ways, which is what makes the showcase a real
+test rather than a demo:
+
+```rust
+wait_healthy(&http, &coord, 30).await?;
+let _ = wait_nodes(&http, &coord, 2, 30).await?;            // ≥ 2 workers registered
+let result: JobResult = http.post(format!("{coord}/showcase/jobs"))
+    .json(&submit).send().await?.error_for_status()?.json().await?;
+
+verify(&result, &oracle, &score_orders(&orders, &users), 2)?;  // oracle + ground truth + distribution
+```
+
+| Check | Catches |
+| ----- | ------- |
+| Reference **oracle** (`expected.json`) | wrong CDC semantics |
+| Sequential **ground truth** (`score_orders`, no engine) | any sharding / ordering / transport bug |
+| **Distribution** (shards disjoint + complete) | a worker silently dropped or double-owned a key |
+
+## Step 10 — Package and run
+
+A multi-stage `Dockerfile` builds the three binaries; an `entrypoint.sh` launches
+the coordinator + two workers + the driver in one container (full pattern:
+[Deploy a job → Package with Docker](/guides/deploy-jobs#4-package-it-with-docker)).
+Then:
+
+```bash
+./nanocap-e2e-cdc/run_e2e.sh
+```
+
+A clean run shards the stream across both workers and prints the materialized
+table:
+
+```text
+job 2: worker worker-a materialized 3 rows (3 bad) for 4 order keys
+job 2: worker worker-b materialized 4 rows (2 bad) for 4 order keys
+job 2: complete — order_enriched has 7 rows, 5 quarantined
+
+  order_id  user  name     country  status   amount   order_status  seq
+  O1        U1    Alice    US       active    120.00  PAID          2   ← update, latest seq wins
+  O2        U2    Bob      CA       active     30.00  CREATED       1
+  O3        U3    Charlie  US       blocked   500.00  CREATED       1
+  O4        U1    Alice    US       active     70.00  CREATED       1   ← duplicate collapsed
+  O5        U1    Alice    US       active     20.00  PAID          3   ← out-of-order seq 2 ignored
+  O7        U2    Bob      CA       active     50.00  CREATED       1   ← before dimension update
+  O8        U2    Bob      US       vip        80.00  CREATED       1   ← after dimension update
+
+all assertions passed
+CDC-ETL SHOWCASE: PASS
+```
+
+`O6` was created then deleted, so it's **absent**; the five malformed events are
+quarantined to `bad_cdc_events` and the job never crashes.
+
+## Scope
+
+<Check>
+  **Proves:** real keyed-state CDC semantics in the dataflow engine — dedup by
+  `event_id`, latest-`seq`-wins, out-of-order safety, physical delete, validation
+  + event-time enrichment — distributed by sharding **by order key** with a union
+  merge, over the control plane + the NNG/Cap'n Proto data plane.
+</Check>
+
+<Warning>
+  **Does not claim:** a continuous Kafka source (inputs are a bounded batch over
+  HTTP), an on-disk Iceberg sink (`order_enriched` is the materialized result),
+  or checkpoint/recovery after a worker crash. A sibling
+  [Flink pipeline](https://github.com/shijinglu/distributed_job_systems/tree/master/flink-e2e-cdc)
+  reads the same fixture from real Kafka and writes a real Iceberg table for
+  comparison.
+</Warning>
+
+**Where the code lives:** `nanocap/crates/nanocap-showcase-cdc` (everything above)
+and `nanocap-e2e-cdc/` (Docker harness + fixture). Unit tests
+(`cargo test -p nanocap-showcase-cdc`) cover the rules, dataflow-vs-ground-truth
+equivalence, sharded-vs-sequential equivalence, and the Cap'n Proto round-trips.
+
+You've now built a real distributed streaming job end-to-end. Next:
+[payment risk scoring](/tutorials/risk-scoring) for keyed sliding windows, or the
+[Concepts](/concepts/overview) reference for any piece you want to go deeper on.

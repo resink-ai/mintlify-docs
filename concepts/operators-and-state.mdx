@@ -1,0 +1,122 @@
+---
+title: "Operators & keyed state"
+description: "The operator catalog, how keyed state is loaded and stored for you, parallelism, and why distribution must preserve key locality."
+---
+
+Operators are the nodes of a [job](/concepts/job); **keyed state** is the
+per-entity memory an `aggregate` operator carries between records. Together they
+are where your logic lives — and the rules around them shape how you distribute
+work.
+
+## The operator catalog
+
+<CardGroup cols={2}>
+  <Card title="Source" icon="play">
+    Produces records into the graph (a file reader, a queue, an in-memory `Vec`).
+    Implement `SourceFn::next` (returns `Some(record)` until exhausted), or use
+    `VecSource` for a bounded batch.
+  </Card>
+  <Card title="Map / Filter" icon="arrow-right-arrow-left">
+    Stateless 1:1 transforms and predicates. Closures must be
+    `Fn + Send + Sync + Clone`; capture shared read-only data behind an `Arc`.
+  </Card>
+  <Card title="KeyBy" icon="key">
+    Stamps a routing key onto each record. Makes the stream **keyed** so the next
+    `aggregate` maintains per-key state.
+  </Card>
+  <Card title="Aggregate" icon="layer-group">
+    Folds records into **one accumulator per key**. The runtime loads the prior
+    state, calls your `AggregateFn`, and stores the result — every record.
+  </Card>
+  <Card title="Sink" icon="stop">
+    Terminates a branch. `CollectSink` gathers into a shared `Vec`; implement
+    `SinkFn::consume` to write to a DB, queue, or file.
+  </Card>
+</CardGroup>
+
+## Keyed state — managed for you
+
+nanocap state is **keyed only**. You implement the fold; the runtime owns the
+storage and the load/store cycle:
+
+```rust
+#[async_trait::async_trait]
+impl AggregateFn<String, Order, OrderState> for OrderAgg {
+    async fn aggregate(&self, key: &String, prev: Option<OrderState>, value: Order)
+        -> Result<OrderState, OperatorError>
+    {
+        let mut st = prev.unwrap_or_default();   // runtime handed you the prior state
+        st.apply(value);                          // your logic
+        Ok(st)                                    // runtime stores this back, keyed
+    }
+}
+```
+
+<Note>
+  **You build** the `aggregate` body (the fold). **nanocap manages** reading
+  `prev` from the keyed state backend, routing same-key records to the same
+  instance, and writing the result back — keyed by the routing key `key_by`
+  stamped on.
+</Note>
+
+The returned value is **both** the stored state **and** the record emitted
+downstream. To emit something different from what you store, return a struct that
+carries both:
+
+```rust
+struct OrderState { acc: OrderAccumulator, row: Option<OrderRow> }
+// the runtime stores the whole struct as state; the sink lifts out `row`.
+```
+
+### Sliding windows live inside the accumulator
+
+There is no separate windowing operator in the showcase path — keep the window
+**inside** the accumulator and prune by event time on each record:
+
+```rust
+st.events.push((value.country, value.event_time_ms));
+st.events.retain(|(_, t)| value.event_time_ms - t <= 30 * 60 * 1000); // trailing 30 min
+```
+
+<Warning>
+  This evaluates windows over the **event-time field** but in **arrival order**
+  (causal pruning). Reordering late events into an earlier window needs
+  watermarks/buffering (`nanocap-plugin-watermark`, `nanocap-windows`), which the
+  showcases don't wire in.
+</Warning>
+
+## Parallelism
+
+`aggregate(MyAgg, SCHEMA, parallelism)` sets how many aggregate instances run.
+Same-key records always land on the same instance, so state stays consistent
+regardless of parallelism. Within a worker, `key_by` routes records to the right
+instance via a versioned routing table — the same mechanism that supports live
+rescale (elasticity is **tier-0 core**, not a plugin).
+
+## Distribution must preserve key locality
+
+Because keyed state lives per partition, **how you shard work across workers has
+to keep each key's records together**:
+
+<Tabs>
+  <Tab title="Additive results → shard by anything">
+    Word counts are additive: split files arbitrarily across workers and **sum**
+    the partial maps. The [word-count](/tutorials/word-count) showcase shards by
+    file.
+  </Tab>
+  <Tab title="Per-key state → shard by key">
+    A per-user window or a per-order CDC fold is **not** additively mergeable, so
+    the [risk-scoring](/tutorials/risk-scoring) showcase shards **by user** and
+    the [CDC-ETL](/tutorials/cdc-etl) showcase shards **by order key** — each
+    entity's full history stays on one worker, and partials are unioned (not
+    reduced).
+  </Tab>
+</Tabs>
+
+<Tip>
+  The test: can two workers' partials be combined without cross-talk? If the
+  merge is a **sum or a union over disjoint keys**, shard freely. If combining
+  needs records from *both* shards for one key, you sharded on the wrong axis.
+</Tip>
+
+Next: [Control vs. data plane](/concepts/control-and-data-plane).

@@ -1,0 +1,140 @@
+---
+title: "Coordinator"
+description: "The control-plane process: what it is, how to deploy one, and how to submit jobs and inspect the cluster over its HTTP control API."
+---
+
+The **coordinator** is the control-plane process. It accepts job submissions,
+registers plugin artifacts, persists the job IR, tracks worker membership, and —
+in a showcase — shards work across workers and merges their results. It is the
+one process a client or driver ever talks to directly.
+
+## What it is
+
+A coordinator is a real [`nanocap_coordinator::Coordinator`](/guides/deploy-jobs#2-the-coordinator)
+wrapped in an HTTP server that mounts three routers:
+
+| Router | Crate | Surface |
+| ------ | ----- | ------- |
+| Canonical control API | `nanocap-control-api` | `POST /api/v1/jobs`, `POST /api/v1/plugins/register`, `GET /api/v1/jobs/:id` |
+| Membership | `nanocap-service-harness` | `POST /nodes/register`, `GET /nodes` |
+| Your orchestration | (your binary) | e.g. `POST /showcase/jobs`, `GET /health` |
+
+<Note>
+  **You build** the orchestration router (how a job is sharded and dispatched);
+  **nanocap manages** the canonical control API and membership — you `merge`
+  them into your app. See [Deploy a job](/guides/deploy-jobs#2-the-coordinator).
+</Note>
+
+## Deploy one
+
+Every showcase ships a `coordinatord` binary. The minimal `main` constructs a
+single-replica coordinator and serves the merged router:
+
+```rust
+let coordinator = Coordinator::new_single_replica(NodeId(0));
+let registry = NodeRegistry::new();
+
+let app = control_api_router(coordinator.clone())   // POST /api/v1/jobs, /plugins/register
+    .merge(membership_router(registry))             // POST /nodes/register, GET /nodes
+    .merge(your_showcase_router(/* state */))        // POST /showcase/jobs, GET /health
+    .layer(DefaultBodyLimit::max(512 * 1024 * 1024)); // large bounded batches
+
+let listener = tokio::net::TcpListener::bind("0.0.0.0:9090").await?;
+axum::serve(listener, app).await?;
+```
+
+Run it directly (the CDC showcase binary, for example):
+
+```bash
+cdc-coordinatord --port 9090
+# cdc-coordinatord listening on http://0.0.0.0:9090
+```
+
+Or via a showcase's Docker harness, which starts a coordinator + workers + driver
+in one container and exposes the port:
+
+```bash
+docker run --rm -p 9090:9090 nanocap-cdc-e2e
+```
+
+## Interact with it
+
+With a coordinator on `:9090`, the control plane is plain HTTP/JSON.
+
+<Steps>
+  <Step title="Check it's alive">
+    ```bash
+    curl localhost:9090/health
+    ```
+  </Step>
+  <Step title="List registered workers (membership)">
+    ```bash
+    curl localhost:9090/nodes
+    # [{"node_id":"worker-a","base_url":"http://127.0.0.1:9101","nng_endpoint":"tcp://127.0.0.1:9201",...}, …]
+    ```
+  </Step>
+  <Step title="Submit a job through the canonical control API">
+    ```bash
+    curl -XPOST localhost:9090/api/v1/jobs \
+      -H 'content-type: application/json' \
+      -d '{"ir":"my-dag-ir","tenant":1,"principal":2}'
+    # 201 Created
+    # {"job_id": 1, "status": "submitted"}
+    ```
+
+    A stable `job_id` plus `submitted` is returned **before** any worker is
+    tasked — the IR and artifact references are persisted first.
+  </Step>
+  <Step title="Submit + run a real distributed job (showcase route)">
+    The showcase route takes the full input (the users dimension + the order CDC
+    stream) and returns the materialized result:
+
+    ```bash
+    curl -XPOST localhost:9090/showcase/jobs \
+      -H 'content-type: application/json' \
+      -d '{"users":[ … cdc_users.json … ],"orders":[ … cdc_orders.json … ]}'
+    # {"job_id":2,"rows":[...],"bad":[...],"partials":[...]}
+    ```
+
+    (The `cdc-driver` assembles this body from the fixture files in
+    `nanocap-e2e-cdc/inputs/`.) This is your orchestration endpoint: it registers
+    the plugin artifact, submits the IR, shards the input, dispatches a task to
+    each worker over the data plane, and merges the partials.
+  </Step>
+</Steps>
+
+## Test it
+
+<Tabs>
+  <Tab title="As a unit (no network)">
+    The `Coordinator` is testable on its own — submit an IR and assert the
+    returned id/status, register an artifact and assert the BLAKE3 digest is
+    persisted. The showcases cover this in `cargo test`.
+  </Tab>
+  <Tab title="End-to-end (the driver)">
+    A showcase's `driver` exercises the canonical endpoint and the orchestration
+    route, then asserts the result against an independent ground truth — its exit
+    code is the verdict:
+
+    ```bash
+    ./nanocap-e2e-cdc/run_e2e.sh   # coordinator + 2 workers + driver, exit 0 = PASS
+    ```
+  </Tab>
+</Tabs>
+
+## What it manages for you
+
+- **Compilation gate.** Submitting a job runs the schema/version/registration
+  checks once, at submit — invalid graphs are rejected before deployment.
+- **Plugin artifact registry.** `register_plugin_with_artifact` records the
+  artifact id, version, **BLAKE3 digest**, URI, tier, and capabilities.
+- **Membership + health.** `NodeRegistry` tracks workers; a health monitor evicts
+  dead ones and can fire an `on_dead` callback so you reschedule their work.
+
+<Info>
+  The reference coordinator is **single-replica** (`new_single_replica`). The
+  replicated-log / multi-replica path is designed but not exercised by the
+  showcases.
+</Info>
+
+Next: [Worker daemon](/concepts/worker-daemon).

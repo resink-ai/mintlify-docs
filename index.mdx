@@ -26,8 +26,9 @@ and exchange data over a pluggable transport (the reference build uses
 
 <CardGroup cols={3}>
   <Card title="Stateful streaming" icon="timeline">
-    Keyed state, per-key sliding windows, and running aggregations — e.g. the
-    [payment risk-scoring](/tutorials/risk-scoring) tutorial.
+    Keyed state, sliding windows, CDC dedup/upsert/delete, and running
+    aggregations — e.g. the [CDC-ETL](/tutorials/cdc-etl) and
+    [payment risk-scoring](/tutorials/risk-scoring) tutorials.
   </Card>
   <Card title="Distributed batch" icon="layer-group">
     Shard inputs across workers, run a dataflow per shard, merge the partials —
@@ -84,7 +85,7 @@ nanocap follows a handful of rules that shape every API you'll touch:
   <Card title="Set up nanocap" icon="wrench" href="/guides/setup">
     Toolchain, workspace layout, and building from source.
   </Card>
-  <Card title="Concepts" icon="diagram-project" href="/guides/concepts">
+  <Card title="Concepts" icon="diagram-project" href="/concepts/overview">
     Coordinator, workers, control vs. data plane, keyed state.
   </Card>
   <Card title="Define a job" icon="code" href="/guides/define-jobs">

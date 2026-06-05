@@ -1,0 +1,126 @@
+---
+title: "Job"
+description: "A job is a typed dataflow graph. What it is, how to define one programmatically, how compile-and-submit works, and how it becomes distributed work."
+---
+
+A **job** is a typed dataflow graph you build with the `nanocap-api` DSL —
+`source → map → key_by → aggregate → sink`. It is the unit you compile and submit.
+A job is **lazy**: chaining the DSL only *describes* the graph; nothing compiles,
+allocates, or runs until you call `submit`.
+
+## What it is
+
+Each node in the graph is an [operator](/concepts/operators-and-state); each edge
+carries a typed record. The graph is data — an IR — that the runtime compiles,
+lays out, and executes.
+
+```rust
+let mut job = Job::new().with_id(1);
+
+let source = job.source::<MyInput, _, _>(|| my_source(), SCHEMA);
+let mapped = source.map(|x| transform(x), SCHEMA);
+let keyed  = mapped.key_by(|x| x.key.clone());
+let agg    = keyed.aggregate(MyAgg, SCHEMA, /* parallelism */ 1);
+let _sink  = agg.sink(|| my_sink());
+```
+
+<Note>
+  **You build** the graph and the closures/operators in it. **nanocap manages**
+  turning it into an executable plan and running it — you never schedule
+  operators or wire channels by hand.
+</Note>
+
+## Define one programmatically
+
+The [Define a job](/guides/define-jobs) guide is the full DSL reference. The
+essentials:
+
+<Steps>
+  <Step title="Make your record types storable">
+    Every value on an edge or in keyed state implements `StateValue`
+    (`encode`/`decode` to bytes). Bridge `serde` for a quick start, or hand-roll
+    a tight binary codec on hot paths.
+  </Step>
+  <Step title="Chain the operators">
+    `source` → stateless `map`/`filter` → `key_by` → `aggregate` (keyed state) →
+    `sink`. Capture shared read-only data behind an `Arc` (closures are cloned
+    per instance).
+  </Step>
+  <Step title="Compile with submit">
+    `job.submit(&compile_opts())` runs the compile rules and returns a
+    `JobHandle`. This is the single choke point where errors surface.
+  </Step>
+  <Step title="Run it through an executor">
+    `MiniCluster::new(1).submit_and_run(handle).await` runs it in-process; a
+    worker daemon runs the same handle per shard in a deployment.
+  </Step>
+</Steps>
+
+## Compile-and-submit
+
+`submit` is where nanocap **fails loud, fails early**. The compile phase rejects,
+before anything runs:
+
+| Check | Rejects |
+| ----- | ------- |
+| Schema equality (R-01) | edges whose `SchemaId`s don't line up |
+| Operator registration | operators whose type ids aren't registered in `CompileOptions` |
+| State versions | a state version outside `[supported_min, supported_max]` |
+
+```rust
+let handle = job.submit(&compile_opts())
+    .map_err(|e| anyhow::anyhow!("compile failed: {e:?}"))?;
+
+let report = MiniCluster::new(1).submit_and_run(handle).await?;
+assert!(report.all_clean(), "job did not finish cleanly: {report:?}");
+```
+
+`report.all_clean()` is your run's pass/fail. After it returns true, read your
+sink buffer for results.
+
+## From in-process job to distributed work
+
+The same `JobHandle` runs three ways, smallest to largest:
+
+<CardGroup cols={3}>
+  <Card title="In a test" icon="flask">
+    `MiniCluster` in a unit test — the fastest feedback loop. Every showcase
+    crate's `cargo test` runs the real engine this way.
+  </Card>
+  <Card title="In a worker" icon="server">
+    A [worker daemon](/concepts/worker-daemon) runs the job per shard inside its
+    NNG reply handler — same engine, now behind the data plane.
+  </Card>
+  <Card title="Across a cluster" icon="sitemap">
+    A [coordinator](/concepts/coordinator) submits the IR, shards the input, and
+    dispatches a task per worker — the job runs on every shard in parallel.
+  </Card>
+</CardGroup>
+
+## Submit a job over the control API
+
+Programmatically you submit the IR to a coordinator and get a stable id back:
+
+```rust
+let job_id = coordinator
+    .submit_job(Bytes::from(ir), TenantId(1), PrincipalId(2)).await?.0;
+```
+
+Over HTTP, that same path is:
+
+```bash
+curl -XPOST localhost:9090/api/v1/jobs \
+  -H 'content-type: application/json' \
+  -d '{"ir":"my-dag-ir","tenant":1,"principal":2}'
+# {"job_id": 1, "status": "submitted"}
+```
+
+<Tip>
+  The `aggregate` output value is **both** the per-key state stored by the
+  runtime **and** the record emitted downstream. To carry richer state than you
+  emit, make the output a struct holding both the accumulator and the value the
+  sink should see — see [Operators & keyed state](/concepts/operators-and-state).
+</Tip>
+
+Next: [Operators & keyed state](/concepts/operators-and-state), or the full
+[Define a job](/guides/define-jobs) DSL reference.
