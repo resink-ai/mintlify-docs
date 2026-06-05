@@ -1,0 +1,85 @@
+---
+title: "Control vs. data plane"
+description: "The two planes of a nanocap cluster: the HTTP/JSON control surface you operate by hand, and the NNG + Cap'n Proto data plane that moves tasks and records."
+---
+
+nanocap deliberately separates two planes. The **control plane** is the
+human/operational surface — submit, register, list, health-check — and rides
+ergonomic **HTTP + JSON**. The **data plane** is the hot path — task dispatch and
+record exchange — and rides a fast, zero-copy **NNG + Cap'n Proto** transport.
+
+```text
+   driver ─── HTTP/JSON ───▶ coordinator ─── HTTP/JSON ◀── worker (membership, /health)
+                                  │
+                                  └── NNG + Cap'n Proto ──▶ worker (task dispatch, data plane)
+```
+
+<Note>
+  Splitting them is the point: the surface a human or script touches stays
+  readable HTTP, while the per-record hot path stays fast and swappable.
+</Note>
+
+## The control plane (HTTP / JSON)
+
+Served by the [coordinator](/concepts/coordinator). Stable, `curl`-able:
+
+```bash
+curl localhost:9090/health                       # liveness
+curl localhost:9090/nodes                         # registered workers (membership)
+curl -XPOST localhost:9090/api/v1/jobs \          # submit a job IR
+  -H 'content-type: application/json' \
+  -d '{"ir":"my-dag-ir","tenant":1,"principal":2}'
+```
+
+| Endpoint | Router | Purpose |
+| -------- | ------ | ------- |
+| `POST /api/v1/jobs` | `nanocap-control-api` | submit a job IR → `{job_id, status}` |
+| `POST /api/v1/plugins/register` | `nanocap-control-api` | register a plugin artifact (BLAKE3 digest) |
+| `POST /nodes/register`, `GET /nodes` | `nanocap-service-harness` | worker membership |
+
+## The data plane (NNG + Cap'n Proto)
+
+How tasks and records actually move between processes. **You don't `curl` this** —
+it's a binary RPC. Three layers, all managed by the runtime once you provide a
+schema:
+
+<Steps>
+  <Step title="Transport — NngTransport">
+    `nanocap-transport-nng` implements the core `Transport` trait over NNG
+    request/reply sockets. It passes the `nanocap-transport-conformance` suite, so
+    any transport that passes the same suite is a drop-in replacement.
+  </Step>
+  <Step title="Codec — Cap'n Proto">
+    Payloads are Cap'n Proto messages (zero-copy on read), defined by a `.capnp`
+    schema you compile in a `build.rs`. **You write the schema** and thin
+    `encode`/`decode` helpers; the wire format and zero-copy reads are managed.
+  </Step>
+  <Step title="Envelope — nng_rpc">
+    `service-harness::nng_rpc` frames a 2-byte **method tag** + a status byte
+    around each payload, so one socket serves many logical methods
+    (`decode_request`, `ok_reply`, `err_reply`).
+  </Step>
+</Steps>
+
+The coordinator calls a worker with `nng_rpc::call(endpoint, method, payload, timeout)`;
+the worker's `ReplyHandler` decodes, runs the [job](/concepts/job), and replies.
+See [Worker daemon](/concepts/worker-daemon#the-reply-handler-what-you-write).
+
+## Which plane carries what
+
+| Concern | Plane | You interact via |
+| ------- | ----- | ---------------- |
+| Submit a job, check status | control | `curl` / `reqwest` |
+| Register / list workers | control | `curl localhost:9090/nodes` |
+| Health, shutdown | control | `curl localhost:9090/health` |
+| Dispatch a task shard | data | `nng_rpc::call` (in your orchestration code) |
+| Return a partial result | data | `nng_rpc::ok_reply` (in your reply handler) |
+
+<Info>
+  **Partial transport.** In the showcases only the **task dispatch / data plane**
+  rides NNG + Cap'n Proto; the job API and membership ride HTTP/JSON, and the full
+  `ControlLink` handshake/credit protocol isn't exercised.
+</Info>
+
+Next: build it all from scratch in the [Tutorials](/tutorials/overview), or read
+the [Deploy a job](/guides/deploy-jobs) guide.

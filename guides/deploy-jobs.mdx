@@ -6,7 +6,7 @@ description: "Turn an in-process job into a real distributed deployment: a coord
 [Define a job](/guides/define-jobs) builds a graph that runs in-process. To run
 it as a **distributed** system you wrap it in three processes — a coordinator, a
 set of worker daemons, and a driver — connected by the two planes from
-[Concepts](/guides/concepts). The `nanocap-service-harness` crate provides the
+[Concepts](/concepts/overview). The `nanocap-service-harness` crate provides the
 reusable plumbing so you write only the job-specific parts.
 
 ## The deployment pattern

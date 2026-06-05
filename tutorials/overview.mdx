@@ -1,21 +1,29 @@
 ---
-title: "The three showcases"
-description: "Three runnable end-to-end showcases, each proving a different class of distributed workload on nanocap — and what each one does and doesn't claim."
+title: "Tutorials"
+description: "Build-from-scratch walkthroughs of four runnable showcases — each one teaches you to construct a class of distributed job on nanocap, marking what you write versus what the runtime manages."
 ---
 
-nanocap ships three **end-to-end showcases**. Each one builds a Docker image,
-launches a coordinator and worker daemons as separate processes, submits a real
-job, and verifies the result — the container's exit code is the verdict. They're
-the source of truth for these docs: every API in the guides is exercised here.
+These tutorials are **build-from-scratch walkthroughs**, not just run-it guides.
+Each one constructs a complete, runnable showcase — record types, operators,
+worker daemon, coordinator, driver, and Docker harness — and pauses at every step
+to mark **what you write** versus **what nanocap manages for you**. Together they
+cover four classes of distributed workload, and they're the source of truth for
+these docs: every API in the [Guides](/guides/define-jobs) is exercised here.
 
-<CardGroup cols={3}>
+<CardGroup cols={2}>
   <Card title="Word count" icon="hashtag" href="/tutorials/word-count">
-    **Distributed batch.** Shard files across workers, run a real
-    `key_by → aggregate` dataflow per shard, merge additive counts.
+    **Distributed batch.** The smallest job — establishes the
+    submit-and-distribute pattern. Shard files, run `key_by → aggregate` per
+    shard, **sum** the partials.
+  </Card>
+  <Card title="CDC-ETL" icon="database" href="/tutorials/cdc-etl">
+    **Streaming CDC.** The deepest build-from-scratch tutorial — dedup,
+    latest-seq, delete, event-time enrichment, sharded by order key with a
+    **union** merge.
   </Card>
   <Card title="Payment risk scoring" icon="shield-halved" href="/tutorials/risk-scoring">
-    **Keyed-state streaming.** Per-user sliding windows, validation,
-    enrichment, shard-by-key, ordered reassembly.
+    **Keyed-state streaming.** Per-user sliding windows, validation, enrichment,
+    shard-by-key, ordered reassembly.
   </Card>
   <Card title="MNIST lifecycle" icon="brain" href="/tutorials/mnist">
     **ML platform.** Parallel ASHA tuning, train→serve handoff, autoscaled
@@ -23,23 +31,50 @@ the source of truth for these docs: every API in the guides is exercised here.
   </Card>
 </CardGroup>
 
+## Where to start
+
+<Steps>
+  <Step title="New to nanocap? Start with word count">
+    The smallest end-to-end job. It establishes the submit-and-distribute pattern
+    the others build on.
+  </Step>
+  <Step title="Want the full build? Do CDC-ETL">
+    The [CDC-ETL tutorial](/tutorials/cdc-etl) builds a real streaming job from an
+    empty crate, step by step, with the "you write vs. runtime manages" split
+    called out at every stage. It's the best single tour of how the pieces fit.
+  </Step>
+  <Step title="Then specialize">
+    [Risk scoring](/tutorials/risk-scoring) for sliding windows;
+    [MNIST](/tutorials/mnist) for a multi-role ML platform with autoscaling.
+  </Step>
+</Steps>
+
+## What you build vs. what nanocap manages
+
+Every tutorial returns to this line. You write the **policy** (your operators,
+your sharding strategy, your driver); the runtime owns the **mechanism**
+(compilation, keyed-state load/store, operator execution, the control API,
+membership, the transport). The [Concepts overview](/concepts/overview#what-you-build-vs-what-the-runtime-manages)
+has the full table; each tutorial calls out the split inline as it builds.
+
 ## What each one demonstrates
 
-| Capability | Word count | Risk scoring | MNIST |
-| ---------- | :--------: | :----------: | :---: |
-| Control-plane job submit (`POST /api/v1/jobs`) | ✅ | ✅ | ✅ |
-| Plugin-artifact registration (BLAKE3 digest) | ✅ | ✅ | ✅ |
-| Real dataflow engine per worker | ✅ | ✅ | ✅ |
-| Keyed state | ✅ (counts) | ✅ (windows) | — |
-| Cross-process NNG + Cap'n Proto data plane | ✅ | ✅ | ✅ |
-| Distribution strategy | shard by file | shard by user (key) | trials across nodes |
-| Validation / enrichment | — | ✅ | — |
-| Autoscaling | — | — | ✅ |
-| Fault tolerance / reschedule | — | — | ✅ |
+| Capability | Word count | CDC-ETL | Risk scoring | MNIST |
+| ---------- | :--------: | :-----: | :----------: | :---: |
+| Control-plane job submit (`POST /api/v1/jobs`) | ✅ | ✅ | ✅ | ✅ |
+| Plugin-artifact registration (BLAKE3 digest) | ✅ | ✅ | ✅ | ✅ |
+| Real dataflow engine per worker | ✅ | ✅ | ✅ | ✅ |
+| Keyed state | ✅ (counts) | ✅ (CDC fold) | ✅ (windows) | — |
+| Cross-process NNG + Cap'n Proto data plane | ✅ | ✅ | ✅ | ✅ |
+| Distribution strategy | shard by file | shard by order key | shard by user (key) | trials across nodes |
+| Validation / enrichment | — | ✅ | ✅ | — |
+| Dedup / update / delete semantics | — | ✅ | — | — |
+| Autoscaling | — | — | — | ✅ |
+| Fault tolerance / reschedule | — | — | — | ✅ |
 
 ## What none of them claim (yet)
 
-All three are **Product-Gate-flavored** tests — they prove the mechanism works
+All are **Product-Gate-flavored** tests — they prove the mechanism works
 end-to-end, not production hardening. Common non-claims:
 
 <AccordionGroup>
@@ -54,39 +89,25 @@ end-to-end, not production hardening. Common non-claims:
     crates exist (`nanocap-plugin-checkpoint`, `nanocap-savepoint-lifecycle`)
     but aren't exercised here.
   </Accordion>
+  <Accordion title="Kafka source / Iceberg sink" icon="database">
+    Inputs are bounded batches over HTTP, not continuous Kafka topics; results are
+    materialized in memory, not written to a lakehouse. The connectors exist
+    (`nanocap-connector-kafka`, `-iceberg`); the CDC-ETL tutorial links a sibling
+    Flink pipeline that uses the real ones for comparison.
+  </Accordion>
   <Accordion title="Multi-host clusters" icon="network-wired">
     Every process runs in one container for reproducibility; "shared storage" is
     a shared directory, not a remote object store. The design supports multi-host
     (see [Deploy a job](/guides/deploy-jobs#multi-host-notes)).
   </Accordion>
-  <Accordion title="Full transport handshake" icon="handshake">
-    Only the task dispatch / data plane rides NNG + Cap'n Proto; the job API and
-    membership ride HTTP/JSON, and the full `ControlLink` handshake/credit
-    protocol isn't exercised.
-  </Accordion>
 </AccordionGroup>
 
 ## How to read a tutorial
 
-Each tutorial follows the same arc:
-
-<Steps>
-  <Step title="Run it">
-    One command, and what a passing run prints.
-  </Step>
-  <Step title="The topology">
-    Which processes start and how they talk.
-  </Step>
-  <Step title="The job">
-    The dataflow graph and the key code, tied back to the guides.
-  </Step>
-  <Step title="The distribution">
-    How work is sharded and results reassembled — and why that strategy.
-  </Step>
-  <Step title="Scope">
-    Exactly what the showcase proves and what it leaves out.
-  </Step>
-</Steps>
+Each one follows a build arc: scaffold → model the data → write the logic →
+wrap it in worker + coordinator + driver → package → run → scope. The
+[CDC-ETL tutorial](/tutorials/cdc-etl) is the fullest expression of this arc;
+the others are tighter but follow the same shape.
 
 Start with [word count](/tutorials/word-count) — it's the smallest, and it
-establishes the submit-and-distribute pattern the other two build on.
+establishes the submit-and-distribute pattern the others build on.

@@ -1,0 +1,108 @@
+---
+title: "Worker daemon"
+description: "The process that runs the dataflow per shard: how to start one, how it self-registers with the coordinator, and how to verify it joined the cluster."
+---
+
+A **worker daemon** is the process that does the actual data processing. It
+self-registers with a [coordinator](/concepts/coordinator), then on each
+dispatched task runs the **real nanocap dataflow engine** over its shard and
+replies with a partial result. Workers are stateless between jobs and
+horizontally scalable — start more to add capacity.
+
+## What it is — two surfaces
+
+A worker runs **two servers** in one process:
+
+| Surface | Plane | Purpose |
+| ------- | ----- | ------- |
+| HTTP daemon (`Daemon::serve`) | control | `/health`, `/shutdown`, and the self-registration loop |
+| NNG RPC server (`serve_reply`) | data | receives a task (Cap'n Proto), runs the dataflow, replies |
+
+<Note>
+  **You build** the NNG `ReplyHandler` (decode the task → run your job → encode
+  the reply). **nanocap manages** the HTTP daemon, `/health`, and the
+  registration retry loop via `service-harness::Daemon`.
+</Note>
+
+## Run one
+
+Each showcase ships a `workerd` binary. Point it at a coordinator and give it an
+identity and ports:
+
+```bash
+cdc-workerd --worker-id worker-a --port 9101 --coordinator http://127.0.0.1:9090
+# cdc-workerd worker-a: NNG RPC server listening on tcp://0.0.0.0:9201
+# service-harness: registered node worker-a at http://127.0.0.1:9101
+```
+
+The NNG (data-plane) port defaults to `--port + 100`. Start as many as you want;
+each gets a distinct `--worker-id` and ports:
+
+```bash
+cdc-workerd --worker-id worker-b --port 9102 --coordinator http://127.0.0.1:9090
+```
+
+<Tip>
+  **Start order doesn't matter.** `Daemon::serve` spawns a registration loop that
+  retries `POST /nodes/register` until the coordinator answers — so workers and
+  the coordinator can boot in any order.
+</Tip>
+
+## Verify it joined
+
+Ask the coordinator who's registered:
+
+```bash
+curl localhost:9090/nodes
+# [{"node_id":"worker-a","base_url":"http://127.0.0.1:9101","nng_endpoint":"tcp://127.0.0.1:9201","role":"cdc-worker"}, …]
+```
+
+A worker advertises both a reachable `base_url` (HTTP) and an `nng_endpoint`
+(data plane) at registration — the coordinator dispatches tasks to the latter.
+
+## The reply handler (what you write)
+
+The handler is the worker's job-specific core: decode the task, run the dataflow,
+encode the reply. The `nng_rpc` envelope gives you the method tag + status:
+
+```rust
+#[async_trait::async_trait]
+impl ReplyHandler for TaskHandler {
+    async fn handle(&self, req: Bytes) -> Result<Bytes, TransportError> {
+        let Some((method, payload)) = nng_rpc::decode_request(&req) else {
+            return Ok(nng_rpc::err_reply("malformed RPC request"));
+        };
+        let task = decode_task(&payload)?;          // your Cap'n Proto decode
+
+        // The dataflow driver future is !Send — run it on a blocking thread.
+        let out = tokio::task::spawn_blocking(move || {
+            run_cdc_etl_blocking(task.orders, task.users, task.job_id)  // the real engine
+        }).await??;
+
+        Ok(nng_rpc::ok_reply(&encode_partial(&out)))  // your Cap'n Proto encode
+    }
+}
+```
+
+The body — `run_cdc_etl_blocking` — builds and runs a real
+[job](/concepts/job) through `MiniCluster`. Everything inside the worker that
+touches **keyed state, routing, and operator execution is managed by the
+runtime**; you supply the operators and the encode/decode.
+
+## Health and failure
+
+- `GET /health` reports liveness; the coordinator's health monitor
+  (`health::spawn_monitor`) polls it and **evicts** a worker that stops
+  answering.
+- On eviction the monitor fires an `on_dead` callback, so your orchestration can
+  reschedule that worker's in-flight shard onto a survivor.
+- `POST /shutdown` lets a worker drain and exit cleanly.
+
+<Info>
+  The showcases run every worker in **one container** for reproducibility. To
+  spread across machines, point `--advertise-host` and `--coordinator` at real
+  hostnames — the registration payload already carries reachable endpoints. See
+  [Deploy a job → Multi-host notes](/guides/deploy-jobs#multi-host-notes).
+</Info>
+
+Next: [Job](/concepts/job).

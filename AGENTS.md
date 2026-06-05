@@ -5,8 +5,10 @@
 - This is the **nanocap** documentation site, built on [Mintlify](https://mintlify.com).
 - Pages are MDX files with YAML frontmatter; navigation lives in `docs.json`.
 - The product source lives one level up: the `nanocap/` Cargo workspace and the
-  three end-to-end showcases (`nanocap-e2e-docker`, `nanocap-e2e-risk`,
-  `nanocap-e2e-mnist`).
+  four end-to-end showcases (`nanocap-e2e-docker`, `nanocap-e2e-cdc`,
+  `nanocap-e2e-risk`, `nanocap-e2e-mnist`). A sibling `flink-e2e-cdc/` runs the
+  same CDC experiment on real Flink/Kafka/Iceberg for the Flink-vs-nanocap
+  comparison (see `outputs/e2e-cdc-benchmark.md`).
 - For Mintlify product knowledge (components, configuration, writing standards),
   install the Mintlify skill: `npx skills add https://mintlify.com/docs`.
 
@@ -33,6 +35,11 @@
   exercised by a passing end-to-end test. Before documenting a capability, check
   it against `nanocap/crates/nanocap-showcase-*` and the `nanocap-e2e-*`
   harnesses.
+- **Tutorials are build-from-scratch.** Each tutorial constructs a showcase from
+  an empty crate and marks "what you write vs. what the runtime manages."
+  `tutorials/cdc-etl.mdx` is the fullest example of this arc. The `Concepts`
+  section is the per-concept reference (Coordinator, Worker daemon, Job,
+  Operators & state, the two planes).
 - **Mark designed-but-unwired capabilities explicitly.** Event-time watermarks,
   checkpoint recovery, and multi-host clustering are designed and have plugin
   crates but are not exercised by the showcases. Each tutorial has a "Scope"

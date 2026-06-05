@@ -9,6 +9,14 @@ shards inputs across workers, each worker runs the real dataflow engine on its
 shard, and the coordinator merges the partials. It maps to PAT-SVC-01
 (coordinator API job submit with artifact references).
 
+<Tip>
+  This page focuses on the **distribution pattern** that every showcase shares.
+  For a full **build-from-scratch** walkthrough — scaffold a crate, write the
+  operators, the worker, the coordinator, and the driver, with the "what you
+  write vs. what the runtime manages" split called out at each step — work
+  through the [CDC-ETL tutorial](/tutorials/cdc-etl).
+</Tip>
+
 ## Run it
 
 ```bash
@@ -165,6 +173,6 @@ curl -XPOST localhost:9090/showcase/jobs \
 DTOs, codec, three binaries) and `nanocap-e2e-docker/` (Docker harness, sample
 inputs).
 
-Next: [payment risk scoring](/tutorials/risk-scoring) — the same pattern, but
-with non-additive **keyed sliding-window state** that forces a shard-by-key
-strategy.
+Next: [CDC-ETL](/tutorials/cdc-etl) — build a real streaming job from an empty
+crate, step by step, with non-additive **keyed state** that forces a shard-by-key
+strategy and a union merge.
